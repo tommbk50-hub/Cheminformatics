@@ -1946,7 +1946,8 @@ chrom_diag = {}
 EMPTY_DETECTED_COLS = [
     "peak_id", "retention_time", "peak start time", "peak end time",
     "scale", "skew", "amplitude", "area", "signal_maximum",
-    "normalised area", "dominant m/z", "Role", "Assignment", "Confidence (%)"
+    "normalised area", "dominant m/z", "Role", "Assignment", "Confidence (%)",
+    "RRF", "Calc. mmol", "Assay Yield (%)",
 ]
 detected_df = pd.DataFrame(columns=EMPTY_DETECTED_COLS)
 peak_assignments = {}
@@ -1958,7 +1959,8 @@ PREDICT_THINKING_BUDGET = 2048
 AUDIT_THINKING_BUDGET = 512
 AUTO_AUDIT_CONF_THRESHOLD = 0.45
 
-INPUT_ROLES = ["Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent"]
+INTERNAL_STANDARD_ROLE = "Internal Standard"
+INPUT_ROLES = ["Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent", INTERNAL_STANDARD_ROLE]
 ROLE_OPTIONS = INPUT_ROLES + ["Product", "Byproduct"]
 AGENT_ROLES = {"Reagent", "Catalyst", "Ligand", "Base", "Solvent"}
 PUBCHEM_PUG = "https://pubchem.ncbi.nlm.nih.gov/rest/pug"
@@ -1971,6 +1973,18 @@ _last_scheme_state = {
     "mapped_smarts": "", "audit_notes": "", "confidence": 0.0
 }
 REACTION_STATE = {"dirty": True, "last_predicted_count": 0}
+
+QUANT_CONFIG = {
+    "enabled": False,
+    "rrf_basis": "molar",
+    "area_source": "tic",
+    "charge_unit": "mmol",
+    "limiting_reactant_smi": "",
+    "lr_charge": 1.0,
+    "is_charge": 0.20,
+    "estimate_uncal_at_1": False,
+    "species_quant": {},
+}
 
 
 def get_gemini_client():
@@ -2625,6 +2639,7 @@ def mol_to_svg_card(name: str, role: str, smiles: str, rationale: str = "") -> s
         "Ligand":    ("#fdf2f8", "#be185d", "#fbcfe8"),
         "Base":      ("#fff7ed", "#c2410c", "#fed7aa"),
         "Solvent":   ("#ecfeff", "#0e7490", "#a5f3fc"),
+        "Internal Standard": ("#eef2ff", "#4338ca", "#a5b4fc"),
         "Product":   ("#f0fdf4", "#15803d", "#86efac"),
         "Byproduct": ("#fff1f2", "#be123c", "#fecdd3"),
     }
@@ -2697,6 +2712,8 @@ header_row = widgets.HBox([
     widgets.HTML(value="<b style='color:#cbd5e1;'>Role</b>", layout=widgets.Layout(width="115px", padding="0 4px")),
     widgets.HTML(value="<b style='color:#cbd5e1;'>SMILES String</b>", layout=widgets.Layout(width="305px", padding="0 4px")),
     widgets.HTML(value="<b style='color:#cbd5e1;'>Exact Mass</b>", layout=widgets.Layout(width="85px", padding="0 4px")),
+    widgets.HTML(value="<b style='color:#cbd5e1;'>RRF</b>", layout=widgets.Layout(width="70px", padding="0 4px")),
+    widgets.HTML(value="<b style='color:#cbd5e1;'>Stoich ν</b>", layout=widgets.Layout(width="70px", padding="0 4px")),
     widgets.HTML(value="", layout=widgets.Layout(width="36px", padding="0 2px")),
 ])
 table_container = widgets.VBox([header_row])
@@ -2709,27 +2726,166 @@ def _mark_rxn_dirty(*_):
     REACTION_STATE["dirty"] = True
 
 
+def _canonical_smiles_safe(smi: str) -> str:
+    """Return canonical isomeric SMILES, or an empty string for invalid input."""
+    if not isinstance(smi, str) or not smi.strip():
+        return ""
+    mol = Chem.MolFromSmiles(smi.strip())
+    return Chem.MolToSmiles(mol, isomericSmiles=True) if mol is not None and mol.GetNumAtoms() else ""
+
+
+def _parse_optional_float(val_str: str) -> float | None:
+    """Parse a finite number; keep blank, invalid, NaN and infinite input as None."""
+    try:
+        value = float(val_str)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if np.isfinite(value) else None
+
+
+def _positive_quant_value(value):
+    value = _parse_optional_float(value)
+    return value if value is not None and value > 0 else None
+
+
+def get_quant_metadata_from_table() -> dict:
+    """Read canonical SMILES -> {name, role, rrf, stoich, calibrated, ...}.
+
+    Live RRF/stoich widgets take precedence over the cache; older rows without
+    them read the cache. Repeated structures are marked ambiguous (`row_count`).
+    """
+    metadata = {}
+    configured = QUANT_CONFIG["species_quant"]
+    standard_rrfs = globals().get("_STANDARD_RRF_PROVENANCE", {})
+    for row in table_container.children[1:]:
+        cells = row.children
+        smi = _canonical_smiles_safe(cells[3].value)
+        if not smi:
+            continue
+        role = cells[2].value
+        is_row = int(role == INTERNAL_STANDARD_ROLE)
+        if smi in metadata:
+            metadata[smi]["row_count"] += 1
+            metadata[smi]["is_row_count"] += is_row
+            continue
+        saved = configured.get(smi, {})
+        rrf_input = cells[5].value if len(cells) >= 8 else saved.get("rrf")
+        rrf = _positive_quant_value(rrf_input)
+        provenance = standard_rrfs.get(smi)
+        if provenance and rrf == provenance["table_rrf"]:
+            # Convert known calibration factors when the display basis changes,
+            # but never transfer a factor between different detector area sources.
+            active_rrf = provenance[QUANT_CONFIG["rrf_basis"]]
+            formatted = format(active_rrf, ".12g")
+            if len(cells) >= 8 and formatted != cells[5].value:
+                cells[5].value = formatted
+                provenance["table_rrf"] = float(formatted)
+            rrf = active_rrf if provenance["area_source"] == QUANT_CONFIG["area_source"] else None
+        elif provenance:
+            # An explicit table edit supplies a new factor in the current basis/source.
+            standard_rrfs.pop(smi)
+        stoich = _positive_quant_value(cells[6].value if len(cells) >= 8 else saved.get("stoich", 1.0)) or 0.0
+        metadata[smi] = {
+            "name": cells[1].value.strip() or smi, "role": role,
+            "rrf": rrf, "stoich": stoich, "calibrated": rrf is not None,
+            "invalid_rrf": rrf is None and rrf_input is not None and bool(str(rrf_input).strip()),
+            "row_count": 1, "is_row_count": is_row,
+        }
+    return metadata
+
+
+def _assigned_peak_smiles(assignment) -> str:
+    """Resolve exactly one unambiguous canonical identity from an assignment."""
+    if not assignment or assignment.get("is_isobaric"):
+        return ""
+    identities = {Chem.MolToSmiles(mol, isomericSmiles=True) for mol in (assignment.get("mols") or []) if mol is not None}
+    explicit = _canonical_smiles_safe(assignment.get("smiles", ""))
+    if explicit:
+        identities.add(explicit)
+    identities.discard("")
+    return next(iter(identities)) if len(identities) == 1 else ""
+
+
+def _resolve_lr_and_is_mmol(table_meta: dict) -> tuple[float, float, float, str, str]:
+    """Return (LR mmol, IS mmol, IS equivalents, canonical LR, canonical IS).
+
+    An empty selection uses the sole Reactant, if unique. Missing/ambiguous
+    identities, nonpositive charges, and invalid units return zero quantities.
+    """
+    reactants = [smi for smi, entry in table_meta.items()
+                 if entry.get("role") == "Reactant" and entry.get("row_count", 1) == 1]
+    standards = [smi for smi, entry in table_meta.items()
+                 if entry.get("is_row_count", int(entry.get("role") == INTERNAL_STANDARD_ROLE))]
+    is_smiles = standards[0] if len(standards) == 1 and table_meta[standards[0]].get("row_count", 1) == 1 else ""
+    selection = QUANT_CONFIG.get("limiting_reactant_smi")
+    lr_smiles = _canonical_smiles_safe(selection) if selection else reactants[0] if len(reactants) == 1 else ""
+    if lr_smiles not in reactants:
+        lr_smiles = ""
+    invalid = (0.0, 0.0, 0.0, lr_smiles, is_smiles)
+    lr_mmol = _positive_quant_value(QUANT_CONFIG.get("lr_charge"))
+    is_mmol = _positive_quant_value(QUANT_CONFIG.get("is_charge"))
+    if not lr_smiles or not is_smiles or lr_mmol is None or is_mmol is None:
+        return invalid
+    unit = QUANT_CONFIG.get("charge_unit")
+    if unit == "mg":
+        lr_mol, is_mol = Chem.MolFromSmiles(lr_smiles), Chem.MolFromSmiles(is_smiles)
+        lr_mw = _positive_quant_value(Descriptors.MolWt(lr_mol)) if lr_mol is not None else None
+        is_mw = _positive_quant_value(Descriptors.MolWt(is_mol)) if is_mol is not None else None
+        if lr_mw is None or is_mw is None:
+            return invalid
+        lr_mmol /= lr_mw
+        is_mmol /= is_mw
+    elif unit != "mmol":
+        return invalid
+    if not (lr_mmol > 0 and is_mmol > 0):
+        return invalid
+    q_is_equiv = _positive_quant_value(is_mmol / lr_mmol)
+    return (lr_mmol, is_mmol, q_is_equiv, lr_smiles, is_smiles) if q_is_equiv is not None else invalid
+
+
 def _renumber_table_rows():
     for idx, row in enumerate(table_container.children[1:], start=1):
         row.children[0].value = f"<span style='color:#cbd5e1;'>{idx}</span>"
 
 
-def create_table_row(comp_no, name, classification, smiles):
+def create_table_row(comp_no, name, classification, smiles, rrf=None, stoich=None):
     role_clean = classification if classification in ROLE_OPTIONS else "Reactant"
+    if rrf is None and stoich is None:
+        saved = QUANT_CONFIG["species_quant"].get(_canonical_smiles_safe(smiles), {})
+        rrf, stoich = saved.get("rrf"), saved.get("stoich", 1.0)
+    elif stoich is None:
+        stoich = 1.0
     w_no = widgets.HTML(value=f"<span style='color:#cbd5e1;'>{comp_no}</span>", layout=widgets.Layout(width="38px", padding="0 4px"))
     w_name = widgets.Text(value=name, placeholder="Name", layout=widgets.Layout(width="245px", padding="0 4px"))
     w_class = widgets.Dropdown(options=ROLE_OPTIONS, value=role_clean, layout=widgets.Layout(width="115px", padding="0 4px"))
     w_smiles = widgets.Text(value=smiles, placeholder="SMILES", layout=widgets.Layout(width="305px", padding="0 4px"))
     w_mass = widgets.HTML(value=f"<span style='color:#93c5fd;font-family:monospace;'>{calculate_exact_mass(smiles)}</span>", layout=widgets.Layout(width="85px", padding="0 4px"))
+    w_rrf = widgets.Text(value="" if rrf is None else str(rrf), placeholder="—", layout=widgets.Layout(width="70px", padding="0 4px"))
+    w_stoich = widgets.FloatText(value=stoich, layout=widgets.Layout(width="70px", padding="0 4px"))
     w_del = widgets.Button(description="✕", tooltip="Remove row", layout=widgets.Layout(width="32px", height="28px", padding="0"))
-    row_box = widgets.HBox([w_no, w_name, w_class, w_smiles, w_mass, w_del])
+    row_box = widgets.HBox([w_no, w_name, w_class, w_smiles, w_mass, w_rrf, w_stoich, w_del])
+
+    def _save_quant_fields(_):
+        can = _canonical_smiles_safe(w_smiles.value)
+        if can:
+            rrf_value = _positive_quant_value(w_rrf.value)
+            QUANT_CONFIG["species_quant"][can] = {
+                "rrf": rrf_value, "stoich": _positive_quant_value(w_stoich.value) or 0.0,
+                "calibrated": rrf_value is not None,
+            }
 
     def _on_smi_edit(ch):
         w_mass.value = f"<span style='color:#93c5fd;font-family:monospace;'>{calculate_exact_mass(ch['new'])}</span>"
+        if _canonical_smiles_safe(ch["old"]) != _canonical_smiles_safe(ch["new"]):
+            # Calibration belongs to the original structure, not its row.
+            w_rrf.value = ""
+            w_stoich.value = 1.0
         _mark_rxn_dirty()
 
     w_smiles.observe(_on_smi_edit, names="value")
     w_class.observe(_mark_rxn_dirty, names="value")
+    w_rrf.observe(_save_quant_fields, names="value")
+    w_stoich.observe(_save_quant_fields, names="value")
 
     def _on_delete_row(_):
         table_container.children = [r for r in table_container.children if r is not row_box]
@@ -2826,7 +2982,7 @@ def on_add_drawn_clicked(_):
             print("⚠️ No structure detected in Ketcher.")
             return
         rows = list(table_container.children)
-        frags = [f.strip() for f in drawn.split(".") if f.strip()]
+        frags = [drawn] if quick_input_role.value == INTERNAL_STANDARD_ROLE else [f.strip() for f in drawn.split(".") if f.strip()]
         for f_smi in frags:
             rows.append(create_table_row(len(rows), f"Drawn {quick_input_role.value}", quick_input_role.value, f_smi))
         table_container.children = rows
@@ -2858,11 +3014,13 @@ def run_reaction_prediction() -> dict:
 
     with status_output:
         clear_output(wait=True)
-        user_inputs = [
+        table_inputs = [
             (r.children[1].value.strip(), r.children[2].value, r.children[3].value.strip())
             for r in table_container.children[1:]
-            if r.children[2].value in INPUT_ROLES and r.children[3].value.strip()
+            if r.children[2].value in INPUT_ROLES
+            and (r.children[3].value.strip() or r.children[2].value == INTERNAL_STANDARD_ROLE)
         ]
+        user_inputs = [entry for entry in table_inputs if entry[1] != INTERNAL_STANDARD_ROLE]
         if not any(role == "Reactant" for _, role, _ in user_inputs):
             print("⚠️ Add at least one Reactant before running reaction prediction.")
             return {"ok": False, "error": "No Reactant in table."}
@@ -2884,14 +3042,15 @@ def run_reaction_prediction() -> dict:
             used_fallback = True
 
         seen_smiles, final_rows, reactant_smis, product_smis = set(), [], [], []
-        for name, role, smi in user_inputs:
-            mol = Chem.MolFromSmiles(smi)
-            if mol:
-                can = Chem.MolToSmiles(mol, isomericSmiles=True)
+        for name, role, smi in table_inputs:
+            can = _canonical_smiles_safe(smi)
+            if can:
                 seen_smiles.add(can)
                 final_rows.append((name, role, can))
                 if role == "Reactant":
                     reactant_smis.append(can)
+            elif role == INTERNAL_STANDARD_ROLE:
+                final_rows.append((name, role, smi))
 
         for p in pred_data.get("products", []):
             mol = Chem.MolFromSmiles(p.get("smiles", ""))
@@ -2949,7 +3108,19 @@ def run_reaction_prediction() -> dict:
             if mapped_rxn:
                 audit_notes = f"Auto-accepted RXNMapper-v2 atom map (conf: {map_conf:.2f}; {rdkit_msg})."
 
-        table_container.children = [header_row] + [create_table_row(i + 1, n, r, s) for i, (n, r, s) in enumerate(final_rows)]
+        old_quant_cells = {}
+        for row in table_container.children[1:]:
+            cells = row.children
+            if len(cells) >= 8:
+                smi = cells[3].value.strip()
+                key = (cells[2].value, _canonical_smiles_safe(smi) or smi)
+                old_quant_cells.setdefault(key, []).append((cells[5].value, cells[6].value))
+        new_rows = [header_row]
+        for i, (name, role, smi) in enumerate(final_rows, start=1):
+            saved = old_quant_cells.get((role, smi))
+            rrf, stoich = saved.pop(0) if saved else (None, 1.0)
+            new_rows.append(create_table_row(i, name, role, smi, rrf=rrf, stoich=stoich))
+        table_container.children = new_rows
         REACTION_STATE["dirty"] = False
         REACTION_STATE["last_predicted_count"] = len(final_rows)
 
@@ -3618,7 +3789,8 @@ def _fast_bounded_fallback(chrom_obj, t_vec, y_vec, centers, stats_dict):
 # NNLS 2D MS1 SPECTRAL DECONVOLUTION & GLOBAL BIPARTITE ASSIGNMENT
 # ------------------------------------------------------------------------------
 def _nnls_unmix_ms1_spectra(
-    ms1_scans: list, c_time: np.ndarray, unmixed_mat: np.ndarray, peaks_df: pd.DataFrame, stats: dict
+    ms1_scans: list, c_time: np.ndarray, unmixed_mat: np.ndarray, peaks_df: pd.DataFrame, stats: dict,
+    fitted_eic_areas: dict | None = None,
 ) -> tuple[dict[int, dict[float, float]], list[dict]]:
     """
     True 2D MS1 Spectral Deconvolution via Non-Negative Least Squares (NNLS):
@@ -3643,6 +3815,10 @@ def _nnls_unmix_ms1_spectra(
         if pmax > 0:
             C_scans[:, k] = np.maximum(0.0, prof / pmax)
             eff_scan_counts[k] = max(1.0, float(np.sum(C_scans[:, k] >= 0.50)))
+    if fitted_eic_areas is not None:
+        # Integrate each unit-apex profile over acquired scan times. Multiplying
+        # by the ion's fitted amplitude gives its background-free component area.
+        profile_integrals = np.diff(scan_rts) @ (0.5 * (C_scans[:-1] + C_scans[1:]))
 
     # Build continuous high-resolution mass centroids across active elution regions (no 0.001/0.02 Da boundary artifacts)
     active_scan_mask = np.max(C_scans, axis=1) >= 0.04
@@ -3691,7 +3867,7 @@ def _nnls_unmix_ms1_spectra(
         eic_bank.append({"mz": exact_mz, "eic": y_clean})
 
         # Solve local active-set NNLS only over peaks where y_clean has signal
-        cand_ks = [k for k in range(k_peaks) if float(np.max(y_clean[C_scans[:, k] >= 0.20])) >= 1.5e3]
+        cand_ks = [k for k in range(k_peaks) if float(np.max(y_clean[C_scans[:, k] >= 0.20], initial=0.0)) >= 1.5e3]
         if not cand_ks:
             continue
 
@@ -3724,6 +3900,9 @@ def _nnls_unmix_ms1_spectra(
                 continue
             # Scale apex amplitude by effective core scan count to match summed window intensity scale
             pure_spectra[k][exact_mz] = pure_spectra[k].get(exact_mz, 0.0) + amp_k * eff_scan_counts[k]
+            if fitted_eic_areas is not None:
+                ion_areas = fitted_eic_areas.setdefault(k, {})
+                ion_areas[exact_mz] = ion_areas.get(exact_mz, 0.0) + amp_k * float(profile_integrals[k])
 
     return pure_spectra, eic_bank
 
@@ -3975,6 +4154,110 @@ def _global_bipartite_assign_peaks(
     return assignments_out
 
 
+def _compute_deconvoluted_eic_areas() -> dict[int, float]:
+    """Return peak ID -> fitted primary-adduct EIC area (intensity × seconds).
+
+    A peak without an identity-matched, NNLS-resolved primary ion is omitted;
+    the unresolved raw EIC and other adducts are not substituted.
+    """
+    fitted = getattr(chrom, "fitted_ms1_eic_areas", {})
+    areas = {}
+    for peak_id, assignment in peak_assignments.items():
+        adducts = assignment.get("adducts") or []
+        ions = fitted.get(peak_id, {})
+        if not adducts or not ions:
+            continue
+        target = _positive_quant_value(adducts[0].get("obs_mz"))
+        if target is None:
+            continue
+        ppm = _positive_quant_value(getattr(chrom, "fitted_ms1_ppm", None)) or 8.0
+        tolerance = max(0.004, target * max(ppm, 8.0) * 1e-6)
+        mz = min(ions, key=lambda mz: abs(mz - target))
+        area = _positive_quant_value(ions[mz])
+        if abs(mz - target) <= tolerance and area is not None:
+            areas[int(peak_id)] = area
+    return areas
+
+
+def apply_is_quantitation_to_detected_df() -> dict:
+    """Refresh quantitation; yields are `12.345678%` or `12.345678%(est)`.
+
+    RRF is displayed in its configured basis, mmol as a numeric string; missing
+    values are `N/A` (`Off` for RRF when disabled). The IS itself has no yield.
+    """
+    result = {"is_detected": False, "is_peak_id": None, "lr_smiles": "", "is_smiles": "", "q_is_equiv": 0.0}
+    enabled = bool(QUANT_CONFIG.get("enabled"))
+    detected_df["RRF"] = "N/A" if enabled else "Off"
+    detected_df["Calc. mmol"] = "N/A"
+    detected_df["Assay Yield (%)"] = "N/A"
+    if not enabled:
+        return result
+
+    metadata = get_quant_metadata_from_table()
+    lr_mmol, is_mmol, q_is_equiv, lr_smiles, is_smiles = _resolve_lr_and_is_mmol(metadata)
+    result.update(lr_smiles=lr_smiles, is_smiles=is_smiles, q_is_equiv=q_is_equiv)
+    if not is_smiles or "peak_id" not in detected_df:
+        return result
+    area_source = QUANT_CONFIG.get("area_source")
+    if area_source == "tic" and "area" in detected_df:
+        areas = dict(zip(detected_df["peak_id"], detected_df["area"]))
+    elif area_source == "base_eic":
+        areas = _compute_deconvoluted_eic_areas()
+    else:
+        return result
+
+    matched = []
+    for peak_id in detected_df["peak_id"]:
+        assignment = peak_assignments.get(peak_id) or {}
+        smi = _assigned_peak_smiles(assignment)
+        entry = metadata.get(smi)
+        role = assignment.get("role") or assignment.get("classification")
+        area = _positive_quant_value(areas.get(peak_id))
+        if (entry and entry["row_count"] == 1 and role == entry["role"] and area is not None
+                and assignment.get("ms1_evidence_verified", True)):
+            matched.append((peak_id, smi, role, area, entry))
+    standards = [(pid, area) for pid, smi, role, area, _ in matched if smi == is_smiles and role == INTERNAL_STANDARD_ROLE]
+    if len(standards) != 1:
+        return result
+
+    is_peak_id, is_area = standards[0]
+    result.update(is_detected=True, is_peak_id=int(is_peak_id))
+    if not lr_mmol or not is_mmol:
+        return result
+    basis = QUANT_CONFIG.get("rrf_basis")
+    if basis not in ("molar", "weight"):
+        return result
+    is_mw = Descriptors.MolWt(Chem.MolFromSmiles(is_smiles)) if basis == "weight" else 1.0
+    for peak_id, smi, role, area, entry in matched:
+        row_mask = detected_df["peak_id"] == peak_id
+        if peak_id == is_peak_id:
+            detected_df.loc[row_mask, ["RRF", "Calc. mmol"]] = ["1", f"{is_mmol:.10g}"]
+            continue
+        if role not in ("Product", "Byproduct") and smi != lr_smiles:
+            continue
+        rrf = entry["rrf"]
+        estimated = (rrf is None and role == "Byproduct" and not entry["invalid_rrf"]
+                     and QUANT_CONFIG.get("estimate_uncal_at_1"))
+        if estimated:
+            rrf = 1.0
+        if rrf is None or not entry["stoich"]:
+            continue
+        rrf_molar = rrf
+        if basis == "weight":
+            rrf_molar *= Descriptors.MolWt(Chem.MolFromSmiles(smi)) / is_mw
+        if _positive_quant_value(rrf_molar) is None:
+            continue
+        amount = (area / is_area) / rrf_molar * is_mmol
+        assay_yield = entry["stoich"] * amount / lr_mmol * 100.0
+        if not np.isfinite(amount) or not np.isfinite(assay_yield):
+            continue
+        suffix = "(est)" if estimated else ""
+        detected_df.loc[row_mask, ["RRF", "Calc. mmol", "Assay Yield (%)"]] = [
+            f"{rrf:.10g}", f"{amount:.10g}", f"{assay_yield:.6f}%{suffix}",
+        ]
+    return result
+
+
 def run_unified_pipeline(
     prom_val,
     t_start=None,
@@ -4067,7 +4350,12 @@ def run_unified_pipeline(
         peaks["normalised area"] = (peaks["area"] / peaks["area"].sum() * 100).map("{:.2f}%".format) if (len(peaks) > 0 and peaks["area"].sum() > 0) else "0.00%"
 
         # NNLS 2D MS1 Spectral Deconvolution (mathematically bleed-free pure spectra)
-        peak_spectra, _ = _nnls_unmix_ms1_spectra(ms1_scans, c_time, unmixed, peaks, stats)
+        eic_areas_by_row = {}
+        peak_spectra, _ = _nnls_unmix_ms1_spectra(ms1_scans, c_time, unmixed, peaks, stats, eic_areas_by_row)
+        chrom.fitted_ms1_eic_areas = {
+            int(row["peak_id"]): eic_areas_by_row.get(idx_row, {}) for idx_row, row in peaks.iterrows()
+        }
+        chrom.fitted_ms1_ppm = stats.get("estimated_ppm", 10.0)
 
         dominant_mz_col = []
         for i in range(len(peaks)):
@@ -4102,6 +4390,7 @@ def run_unified_pipeline(
         peaks["Role"], peaks["Assignment"], peaks["Confidence (%)"] = role_col, assignment_col, confidence_col
         detected_df = peaks.copy()
         peak_ms1_spectra = {int(row["peak_id"]): peak_spectra.get(idx_row, {}) for idx_row, row in peaks.iterrows()}
+        apply_is_quantitation_to_detected_df()
         display(detected_df)
     return True
 
@@ -4163,6 +4452,7 @@ BENCH_CONTAMINANTS = {
 }
 
 ROLE_STYLES = {
+    "Internal Standard": {"bg": "rgba(99, 102, 241, 0.20)", "fg": "#a5b4fc", "border": "rgba(99, 102, 241, 0.55)", "short": "IS"},
     "Product":           {"bg": "rgba(34, 197, 94, 0.18)",   "fg": "#86efac", "border": "rgba(34, 197, 94, 0.48)",   "short": "Prod"},
     "Target Product":    {"bg": "rgba(34, 197, 94, 0.18)",   "fg": "#86efac", "border": "rgba(34, 197, 94, 0.48)",   "short": "Prod"},
     "Reactant":          {"bg": "rgba(56, 189, 248, 0.16)",  "fg": "#7dd3fc", "border": "rgba(56, 189, 248, 0.45)",  "short": "SM"},
@@ -4321,7 +4611,7 @@ def _sync_species_to_table_container(entries: list[tuple[str, str, str, str]]) -
 
     rationales_dict = globals().get("_species_rationales")
     valid_roles = set(globals().get("ROLE_OPTIONS", [
-        "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent", "Product", "Byproduct"
+        "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent", "Product", "Byproduct", "Internal Standard"
     ]))
 
     new_rows = []
@@ -4377,7 +4667,7 @@ def extract_role_label(assign_dict: dict) -> str:
         full_str = str(assign_dict.get("full_assignment", ""))
         for role_key in (
             "Target Product", "Product", "Starting Material", "Reactant",
-            "Catalyst", "Ligand", "Base", "Reagent", "Solvent", "Byproduct"
+            "Catalyst", "Ligand", "Base", "Reagent", "Solvent", "Byproduct", "Internal Standard"
         ):
             if f"({role_key})" in full_str:
                 raw_role = role_key
@@ -4455,6 +4745,7 @@ def get_user_candidate_molecules() -> str:
     if not candidates:
         return "No candidate reaction components found in Cell 3 table."
 
+    quant_meta = get_quant_metadata_from_table() if QUANT_CONFIG["enabled"] else None
     rows = []
     for name, role, smi in candidates:
         mol, clean_smi, _ = safe_mol_from_smiles(smi)
@@ -4478,33 +4769,48 @@ def get_user_candidate_molecules() -> str:
                 "TPSA": round(rdMolDescriptors.CalcTPSA(mol), 1),
                 "Isotope_Signature": iso_sig,
             })
+            if quant_meta is not None:
+                meta = quant_meta.get(_canonical_smiles_safe(clean_smi), {})
+                rows[-1].update(MW_Avg=Descriptors.MolWt(mol), RRF=meta.get("rrf"), Stoich=meta.get("stoich", 1.0))
     return pd.DataFrame(rows).to_markdown(index=False)
 
 
 def get_detected_peaks_summary() -> str:
     """Returns the full tabular summary of all deconvoluted crude reaction HPLC-MS peaks (`detected_df`)."""
-    if "detected_df" not in globals():
+    if globals().get("detected_df") is None:
         return "Error: detected_df not found in memory. Run deconvolution first."
     cols = [
         c for c in [
             "peak_id", "retention_time", "peak start time", "peak end time",
-            "normalised area", "Role", "dominant m/z", "Assignment", "Confidence (%)"
+            "normalised area", "Role", "dominant m/z", "Assignment", "Confidence (%)",
+            "RRF", "Calc. mmol", "Assay Yield (%)",
         ]
         if c in detected_df.columns
     ]
     return detected_df[cols].to_markdown(index=False)
 
 
+def _purity_verified(result: dict) -> bool:
+    return (
+        not result.get("error")
+        and not result.get("coeluting_alerts")
+        and result.get("purity_verdict") == "SPECTRA HOMOGENEOUS (PURE PEAK)"
+    )
+
+
 def calculate_crude_reaction_conversion_summary() -> dict:
-    """Computes synthetic conversion, LCAP% TIC assay yield, unreacted starting material %, and byproduct/auxiliary breakdown."""
-    if "detected_df" not in globals():
+    """Summarize qualitative TIC areas and, when enabled, the MS1 internal-standard assay."""
+    if globals().get("detected_df") is None:
         return {"error": "detected_df not found in memory. Run deconvolution first."}
 
+    quant = apply_is_quantitation_to_detected_df()
     role_totals = {
         "Product": 0.0, "Reactant": 0.0, "Byproduct": 0.0, "Catalyst": 0.0,
-        "Ligand": 0.0, "Base": 0.0, "Reagent": 0.0, "Solvent": 0.0, "Unassigned": 0.0
+        "Ligand": 0.0, "Base": 0.0, "Reagent": 0.0, "Solvent": 0.0, "Unassigned": 0.0,
+        "Internal Standard": 0.0,
     }
     peak_breakdown = []
+    product_yields, lr_yields, calibrated_byproducts, estimated_byproducts = [], [], [], []
 
     for _, row in detected_df.iterrows():
         p_id = int(row["peak_id"])
@@ -4514,8 +4820,8 @@ def calculate_crude_reaction_conversion_summary() -> dict:
         except ValueError:
             area_pct = 0.0
 
-        if "peak_assignments" in globals() and p_id in peak_assignments:
-            assign = peak_assignments[p_id]
+        assign = (globals().get("peak_assignments") or {}).get(p_id, {})
+        if assign:
             name = assign.get("display_name", "Assigned")
             role = extract_role_label(assign)
         else:
@@ -4529,18 +4835,274 @@ def calculate_crude_reaction_conversion_summary() -> dict:
             "peak_id": p_id, "rt_sec": round(rt, 1), "role": role,
             "compound": name, "tic_area_pct": round(area_pct, 2)
         })
+        if quant.get("is_detected"):
+            assay_role = assign.get("role") or assign.get("classification") or role
+            raw = str(row.get("Assay Yield (%)", "")).lower()
+            estimated = "(est)" in raw
+            value = _parse_optional_float(raw.replace("(est)", "").strip().rstrip("%").strip())
+            if value is None or not math.isfinite(value):
+                continue
+            if assay_role == "Byproduct":
+                if not estimated:
+                    calibrated_byproducts.append(value)
+                elif QUANT_CONFIG["estimate_uncal_at_1"]:
+                    estimated_byproducts.append(value)
+            elif not estimated and assay_role == "Product":
+                product_yields.append(value)
+            elif (
+                not estimated and assay_role == "Reactant" and quant.get("lr_smiles")
+                and _assigned_peak_smiles(assign) == quant["lr_smiles"]
+            ):
+                lr_yields.append(value)
 
     rxn_mass_balance = role_totals["Product"] + role_totals["Reactant"] + role_totals["Byproduct"]
     conversion_pct = round(((role_totals["Product"] + role_totals["Byproduct"]) / rxn_mass_balance) * 100.0, 2) if rxn_mass_balance > 0 else 0.0
     selectivity_pct = round((role_totals["Product"] / rxn_mass_balance) * 100.0, 2) if rxn_mass_balance > 0 else 0.0
 
-    return {
+    result = {
         "role_area_percentages": role_totals,
         "estimated_sm_conversion_pct": conversion_pct,
         "estimated_product_selectivity_among_reacting_species_pct": selectivity_pct,
         "peak_by_peak_breakdown": peak_breakdown,
         "analytical_note": "TIC area percentages reflect ESI+ ionization efficiency as well as molar abundance (e.g., phosphine oxides and basic amines ionize strongly).",
     }
+    if QUANT_CONFIG["enabled"]:
+        if not quant.get("is_detected"):
+            result["quantitative_is_assay"] = {
+                "is_detected": False,
+                "warning": "IS quantitation enabled, but no peak matched the Internal Standard. Showing Area% only.",
+            }
+        else:
+            is_pid = quant["is_peak_id"]
+            product = round(sum(product_yields), 2) if product_yields else None
+            remaining = round(sum(lr_yields), 2) if lr_yields else None
+            cal_balance = round(sum(product_yields + lr_yields + calibrated_byproducts), 2)
+            total_balance = round(cal_balance + sum(estimated_byproducts), 2)
+            result["quantitative_is_assay"] = {
+                "is_detected": True,
+                "is_peak_id": is_pid,
+                "is_peak_pure": _purity_verified(check_peak_purity_and_coelution(is_pid)),
+                "area_source": QUANT_CONFIG["area_source"],
+                "rrf_basis": QUANT_CONFIG["rrf_basis"],
+                "q_is_equiv": quant.get("q_is_equiv"),
+                "product_assay_yield_pct": product,
+                "remaining_lr_assay_pct": remaining,
+                "true_sm_conversion_pct": round(max(0.0, 100.0 - remaining), 2) if remaining is not None else None,
+                "calibrated_byproduct_yield_pct": round(sum(calibrated_byproducts), 2),
+                "estimated_byproduct_yield_pct": round(sum(estimated_byproducts), 2),
+                "calibrated_mass_balance_pct": cal_balance,
+                "total_est_mass_balance_pct": total_balance,
+                "unaccounted_mass_pct": round(max(0.0, 100.0 - total_balance), 2),
+                "ms1_linearity_note": "MS1-only assay yields require ESI+ linear-range calibration using the same area source and comparable matrix.",
+            }
+    return result
+
+
+def _resolve_quant_species(identifier: str, table_meta: dict) -> str:
+    """Resolve an unambiguous name (case insensitive) or canonical SMILES."""
+    key = identifier.strip()
+    # Try names first to avoid parsing ordinary compound names as SMILES.
+    matches = [smi for smi, meta in table_meta.items() if meta["name"].casefold() == key.casefold()]
+    if len(matches) == 1:
+        return matches[0] if table_meta[matches[0]].get("row_count", 1) == 1 else ""
+    smi = _canonical_smiles_safe(key)
+    return smi if smi in table_meta and table_meta[smi].get("row_count", 1) == 1 else ""
+
+
+_STANDARD_RRF_PROVENANCE = globals().setdefault("_STANDARD_RRF_PROVENANCE", {})
+
+
+def _write_species_rrfs(updates: dict, table_meta: dict) -> None:
+    quant_species = QUANT_CONFIG["species_quant"]
+    for smi, rrf in updates.items():
+        _STANDARD_RRF_PROVENANCE.pop(smi, None)
+        quant_species[smi] = {
+            "rrf": rrf, "stoich": table_meta[smi]["stoich"], "calibrated": rrf is not None,
+        }
+    for row in table_container.children[1:]:
+        if len(row.children) < 8:
+            continue
+        smi = _canonical_smiles_safe(row.children[3].value)
+        if smi in updates and row.children[2].value != "Internal Standard":
+            rrf = updates[smi]
+            row.children[5].value = "" if rrf is None else format(rrf, ".12g")
+
+
+def _parsed_quant_species_json(payload: str, table_meta: dict, *, allow_clear: bool = False) -> dict:
+    entries = json.loads(payload)
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError("Enter a nonempty JSON object keyed by reaction-table name or SMILES.")
+    updates = {}
+    for label, raw in entries.items():
+        smi = _resolve_quant_species(label, table_meta)
+        if not smi or table_meta[smi]["role"] == "Internal Standard":
+            raise ValueError(f"'{label}' is not an unambiguous non-IS species in the reaction table.")
+        if smi in updates:
+            raise ValueError(f"Multiple entries refer to '{label}'.")
+        if allow_clear and (raw is None or raw == ""):
+            updates[smi] = None
+            continue
+        value = _parse_optional_float(str(raw))
+        if value is None or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"'{label}' must have a finite positive value.")
+        updates[smi] = value
+    return updates
+
+
+def calibrate_rrf_from_standard_mzml(
+    std_mzml_path: str, is_charge: float, analyte_charges_json: str,
+    charge_unit: str = "mmol", area_source: str = "tic",
+) -> dict:
+    """Fit an MS1 calibration standard and store RRFs for known charges (JSON name/SMILES to amount).
+
+    Use the same area source for the standard and crude assay, within the ESI+ linear range.
+    """
+    from types import SimpleNamespace
+
+    if charge_unit not in ("mmol", "mg") or area_source not in ("tic", "base_eic"):
+        return {"error": "Use mmol or mg for charges, and tic or base_eic for areas."}
+    if not std_mzml_path.lower().endswith(".mzml"):
+        return {"error": "Select a standard .mzML file."}
+    if not math.isfinite(is_charge) or is_charge <= 0:
+        return {"error": "The standard IS charge must be finite and positive."}
+    table_meta = get_quant_metadata_from_table()
+    standards = [
+        smi for smi, meta in table_meta.items()
+        if meta.get("is_row_count", int(meta["role"] == "Internal Standard"))
+    ]
+    if len(standards) != 1 or table_meta[standards[0]].get("row_count", 1) != 1:
+        return {"error": "Configure exactly one Internal Standard in the reaction table."}
+    is_smi = standards[0]
+    try:
+        analytes = _parsed_quant_species_json(analyte_charges_json, table_meta)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    ns = globals()
+    widget_names = ("prominence_input", "rt_start_input", "rt_end_input", "baseline_dropdown", "eic_shoulder_toggle")
+    state_names = (
+        "mzml_filename", "od", "hplc_df", "t_min_full", "t_max_full", "default_prominence",
+        "current_prominence_val", "chrom_diag", "detected_df", "peak_assignments", "peak_ms1_spectra", "chrom",
+        "AGENT_EXTRA_SEEDS", "AGENT_DROP_SEEDS", "AGENT_WINDOW_SCALE_CONSTRAINTS",
+        "AGENT_MAX_SCALE_MULT", "AGENT_APEX_HALF_WIN", "output_area", "clear_output", "display",
+        "apply_is_quantitation_to_detected_df",
+        *widget_names,
+    )
+    missing = object()
+    snapshot = {name: ns.get(name, missing) for name in state_names}
+    areas_by_smiles = {}
+    try:
+        # The loader writes controls and the fitter displays its table. Isolate both
+        # so neither widget observers nor output can see the temporary standard.
+        for name in widget_names:
+            if snapshot[name] is not missing:
+                ns[name] = SimpleNamespace(value=snapshot[name].value)
+        ns.update(
+            output_area=contextlib.nullcontext(), clear_output=lambda **_: None, display=lambda *_: None,
+            apply_is_quantitation_to_detected_df=lambda: {},
+        )
+        load_mzml_data(std_mzml_path)
+        if not run_unified_pipeline(default_prominence, baseline_mode="Auto", detect_shoulders=True):
+            return {"error": "Could not fit the calibration standard."}
+        areas = _compute_deconvoluted_eic_areas() if area_source == "base_eic" else dict(zip(detected_df["peak_id"], detected_df["area"]))
+        for pid, assignment in peak_assignments.items():
+            smi = _assigned_peak_smiles(assignment)
+            if smi == is_smi and extract_role_label(assignment) != "Internal Standard":
+                continue
+            area = float(areas.get(pid, 0.0))
+            if smi and math.isfinite(area) and area > 0:
+                areas_by_smiles.setdefault(smi, []).append(area)
+    except Exception as exc:
+        return {"error": f"Could not analyze the standard: {exc}"}
+    finally:
+        for name, value in snapshot.items():
+            if value is missing:
+                ns.pop(name, None)
+            else:
+                ns[name] = value
+
+    is_areas = areas_by_smiles.get(is_smi, [])
+    if len(is_areas) != 1:
+        return {"error": "The standard needs one unambiguous positive-area Internal Standard peak."}
+    mw_is = Descriptors.MolWt(Chem.MolFromSmiles(is_smi))
+    n_is = is_charge if charge_unit == "mmol" else is_charge / mw_is
+    basis = QUANT_CONFIG["rrf_basis"]
+    calibrated, skipped, updates = [], [], {}
+    for smi, charge in analytes.items():
+        name = table_meta[smi]["name"]
+        analyte_areas = areas_by_smiles.get(smi, [])
+        if len(analyte_areas) != 1:
+            skipped.append(name)
+            continue
+        mw = Descriptors.MolWt(Chem.MolFromSmiles(smi))
+        n_analyte = charge if charge_unit == "mmol" else charge / mw
+        if n_analyte <= 0:
+            skipped.append(name)
+            continue
+        rrf_molar = (analyte_areas[0] / is_areas[0]) * (n_is / n_analyte)
+        rrf_weight = rrf_molar * mw_is / mw
+        if not all(math.isfinite(x) and x > 0 for x in (rrf_molar, rrf_weight)):
+            skipped.append(name)
+            continue
+        updates[smi] = rrf_molar if basis == "molar" else rrf_weight
+        calibrated.append({
+            "name": name, "smiles": smi, "rrf_molar": rrf_molar, "rrf_weight": rrf_weight,
+        })
+    if not updates:
+        return {"error": "No requested analytes had an unambiguous positive-area peak in the standard.", "skipped": skipped}
+
+    _write_species_rrfs(updates, table_meta)
+    for item in calibrated:
+        smi = item["smiles"]
+        _STANDARD_RRF_PROVENANCE[smi] = {
+            "molar": item["rrf_molar"], "weight": item["rrf_weight"], "area_source": area_source,
+            "table_rrf": float(format(updates[smi], ".12g")),
+        }
+    apply_is_quantitation_to_detected_df()
+    _refresh_detected_table_output()
+    _trigger_workbench_refresh()
+    result = {"calibrated": calibrated, "skipped": skipped, "rrf_basis": basis, "area_source": area_source}
+    if area_source != QUANT_CONFIG["area_source"]:
+        result["warning"] = "These RRFs will not contribute to assay yields until you select the calibrated area source."
+    return result
+
+
+def update_quantitation_settings(
+    enabled: bool = True, rrf_basis: str = "", area_source: str = "", lr_charge: float = -1.0,
+    is_charge: float = -1.0, charge_unit: str = "", species_rrf_updates_json: str = "",
+    estimate_uncal_at_1: bool = False,
+) -> dict:
+    """Set the MS1 assay options without refitting. Override RRFs by name/SMILES (JSON null clears an RRF)."""
+    changes = {"enabled": enabled, "estimate_uncal_at_1": estimate_uncal_at_1}
+    for key, value, choices in (
+        ("rrf_basis", rrf_basis, ("molar", "weight")), ("area_source", area_source, ("tic", "base_eic")),
+        ("charge_unit", charge_unit, ("mmol", "mg")),
+    ):
+        if value:
+            if value not in choices:
+                return {"error": f"Invalid {key}: use {' or '.join(choices)}."}
+            changes[key] = value
+    for key, value in (("lr_charge", lr_charge), ("is_charge", is_charge)):
+        if value != -1.0:
+            if not math.isfinite(value) or value <= 0:
+                return {"error": f"{key} must be finite and positive."}
+            changes[key] = value
+    if species_rrf_updates_json.strip():
+        table_meta = get_quant_metadata_from_table()
+        try:
+            updates = _parsed_quant_species_json(species_rrf_updates_json, table_meta, allow_clear=True)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        _write_species_rrfs(updates, table_meta)
+
+    QUANT_CONFIG.update(changes)
+    sync_controls = globals().get("_sync_quant_widgets_from_config")
+    if callable(sync_controls):
+        sync_controls()
+    summary = calculate_crude_reaction_conversion_summary()
+    _refresh_detected_table_output()
+    _trigger_workbench_refresh()
+    return summary
 
 
 def get_peak_details(peak_id: int) -> dict:
@@ -5859,6 +6421,7 @@ def assign_peaks_and_replot_chromatogram(
                     "adduct": adduct_name, "obs_mz": bh["observed_mz"],
                     "calc_mz": calc_mz, "ppm": bh["ppm_error"], "intensity": bh["intensity"],
                 })
+        has_observed_adduct = bool(observed_adducts)
         if observed_adducts:
             observed_adducts.sort(key=lambda x: x["intensity"], reverse=True)
         else:
@@ -5883,6 +6446,7 @@ def assign_peaks_and_replot_chromatogram(
             "classification": cls_label,
             "full_assignment": f"{name} ({cls_label})",
             "is_isobaric": False,
+            "ms1_evidence_verified": has_observed_adduct,
             "formula": formula,
             "mols": [mol],
             "adducts": observed_adducts,
@@ -5908,6 +6472,7 @@ def assign_peaks_and_replot_chromatogram(
         })
 
     n_added_table = _sync_species_to_table_container(table_sync_entries)
+    apply_is_quantitation_to_detected_df()
     _refresh_detected_table_output()
     synced = _trigger_workbench_refresh()
     return {
@@ -6175,6 +6740,7 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
     unassigned_real_pct = 0.0
     max_scale_obs = 0.0
     impure_peaks = []
+    is_purity_results = {}
     suggested_seed_rts = []
     seed_dedup_tol = max(2.5 * dt, 2.0)
     preview = []
@@ -6217,8 +6783,11 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
         if (scale_val > max_healthy_scale) or (span_val > max_healthy_span):
             ballooning_peaks += 1
 
-        if area_val >= 1.0 and p_id > 0 and "od" in globals() and od is not None:
+        is_standard = role_val == "Internal Standard"
+        if p_id > 0 and (is_standard or (area_val >= 1.0 and "od" in globals() and od is not None)):
             pur = check_peak_purity_and_coelution(p_id)
+            if is_standard:
+                is_purity_results[p_id] = _purity_verified(pur)
             if pur.get("coeluting_alerts"):
                 pk_seeds = pur.get("suggested_seed_rts", [])
                 impure_peaks.append({
@@ -6248,6 +6817,11 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
         rel_rmse_pct = round(float(np.sqrt(np.mean(res_vec ** 2)) / max(float(np.max(y_arr)), 1.0) * 100.0), 2)
 
     suggested_seed_rts.sort()
+    quant_enabled = bool(QUANT_CONFIG["enabled"])
+    # The actual QC frame is the live fit. Use the same IS-eligibility checks
+    # as the assay so an unmatched label or unavailable EIC cannot pass QC.
+    assay_is_pid = apply_is_quantitation_to_detected_df().get("is_peak_id") if quant_enabled else None
+    is_peak_id = assay_is_pid if quant_enabled else next(iter(is_purity_results), None)
     return {
         "n_peaks": int(len(df)),
         "residual_rel_rmse_pct": rel_rmse_pct,
@@ -6263,6 +6837,10 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
         "unassigned_noise_lcap_pct": round(unassigned_noise_pct, 2),
         "unassigned_real_peaks": unassigned_real_peaks,
         "unassigned_real_lcap_pct": round(unassigned_real_pct, 2),
+        "is_quant_enabled": quant_enabled,
+        "is_peak_found": is_peak_id in is_purity_results,
+        "is_peak_id": is_peak_id,
+        "is_peak_pure": len(is_purity_results) == 1 and is_purity_results.get(is_peak_id, False),
         "impure_peaks": impure_peaks,
         "suggested_seed_rts": suggested_seed_rts,
         "active_surgical_seeds": {
@@ -6285,12 +6863,15 @@ def _identify_diagnostic_problem_windows(
         for _, row in df.iterrows():
             pid = int(row["peak_id"])
             area_v = float(str(row.get("normalised area", "0%")).replace("%", "").strip() or 0.0)
-            if area_v >= 1.0:
+            is_standard = row.get("Role") == "Internal Standard"
+            if is_standard or area_v >= 1.0:
                 pur = check_peak_purity_and_coelution(pid)
-                if pur.get("coeluting_alerts"):
+                if pur.get("coeluting_alerts") or (is_standard and not _purity_verified(pur)):
                     rt0 = float(row["retention_time"])
                     sc = max(float(row.get("scale", 3.5)), 2.5)
-                    candidates.append((100.0 + area_v, rt0 - 4.0 * sc, rt0 + 4.0 * sc, f"Impure P{pid} ({rt0:.1f}s)"))
+                    priority = math.inf if is_standard else 100.0 + area_v
+                    label = "Impure IS" if is_standard else "Impure"
+                    candidates.append((priority, rt0 - 4.0 * sc, rt0 + 4.0 * sc, f"{label} P{pid} ({rt0:.1f}s)"))
 
     # 2. Overlapping multiplets where ΔRT < 2.5 * FWHM
     rts = df["retention_time"].to_numpy(dtype=float)
@@ -6387,6 +6968,7 @@ def _render_qc_chromatogram_png(df: pd.DataFrame, step: int, params: dict) -> by
         ax.set_facecolor("#0f172a")
 
     role_colors = {
+        "Internal Standard": "#818cf8",
         "Product": "#22c55e", "Target Product": "#22c55e",
         "Reactant": "#38bdf8", "Starting Material": "#38bdf8",
         "Byproduct": "#f59e0b", "Catalyst": "#a855f7",
@@ -6413,7 +6995,8 @@ def _render_qc_chromatogram_png(df: pd.DataFrame, step: int, params: dict) -> by
         col = role_colors.get(role, "#a855f7")
         ax1.fill_between(t_grid, 0, comp_y, color=col, alpha=0.25, zorder=2)
         ax1.plot(t_grid, comp_y, color=col, lw=1.05, alpha=0.90, zorder=2)
-        ax1.text(rt_apex, float(comp_y.max()) * 1.03, f"P{pid}\n{rt_apex:.1f}s", color=col, fontsize=7.0, ha="center", va="bottom", fontweight="bold", zorder=5)
+        label = f"P{pid} [IS]" if role == "Internal Standard" else f"P{pid}"
+        ax1.text(rt_apex, float(comp_y.max()) * 1.03, f"{label}\n{rt_apex:.1f}s", color=col, fontsize=7.0, ha="center", va="bottom", fontweight="bold", zorder=5)
 
     for ex_rt in globals().get("AGENT_EXTRA_SEEDS", []):
         if t_start <= float(ex_rt) <= t_end:
@@ -6576,6 +7159,7 @@ VISION_QC_SYSTEM_INSTRUCTION = (
     "(3) `unassigned_noise_peaks == 0`,\n"
     "(4) `suggested_seed_rts` is empty, AND\n"
     "(5) Panel 2 & Panel 3 show no major unmodeled shoulder spikes (+Residual > 3σ backed by a distinct local EIC apex) or broad negative overshoot troughs.\n"
+    "(6) If `is_quant_enabled` is true, return PASS only if `is_peak_found == True` and `is_peak_pure == True`.\n"
     "SURGICAL OVERRIDE RULES (PREFER REGIONAL / PER-PEAK OVER GLOBAL MULTIPLIERS):\n"
     "- Read exact retention times directly from the Panel 1/2/3 ruler ticks and EIC crop legends:\n"
     "  * Unmodeled shoulder / co-eluter -> pass `add_seed_rts: [rt_sec, ...]` or `split_peak_ids: [peak_id]`.\n"
@@ -6728,13 +7312,19 @@ def run_agentic_qc_loop(
             s for s in metrics.get("suggested_seed_rts", [])
             if all(abs(s - prev) > max(2.5 * metrics["method_dt_s"], 1.5) for prev in attempted_seeds)
         ]
+        is_gate_ok = (not metrics.get("is_quant_enabled", False)) or (
+            metrics.get("is_peak_found", False) and metrics.get("is_peak_pure", False)
+        )
         hard_pass = (
             metrics["n_peaks"] > 0
             and metrics["duplicate_assignments"] == 0
             and metrics["ballooning_peaks"] == 0
             and metrics["unassigned_noise_peaks"] == 0
             and len(unattempted_suggestions) == 0
+            and is_gate_ok
         )
+        if status == "PASS" and not is_gate_ok:
+            decision.update(status="RETRY", reason="Internal Standard peak is missing or spectral purity was not verified.")
         if status == "PASS" and hard_pass:
             _trigger_workbench_refresh()
             if status_html is not None:
@@ -6808,6 +7398,7 @@ def refit_chromatogram_peaks(
             "role_area_percentages": conv.get("role_area_percentages", {}),
             "estimated_sm_conversion_pct": conv.get("estimated_sm_conversion_pct", 0.0),
             "estimated_product_selectivity_pct": conv.get("estimated_product_selectivity_among_reacting_species_pct", 0.0),
+            **({"quantitative_is_assay": conv["quantitative_is_assay"]} if "quantitative_is_assay" in conv else {}),
         },
     }
 
@@ -6836,6 +7427,7 @@ def run_autonomous_vision_qc(max_iters: int = 4) -> dict:
             "role_area_percentages": conv.get("role_area_percentages", {}),
             "estimated_sm_conversion_pct": conv.get("estimated_sm_conversion_pct", 0.0),
             "estimated_product_selectivity_pct": conv.get("estimated_product_selectivity_among_reacting_species_pct", 0.0),
+            **({"quantitative_is_assay": conv["quantitative_is_assay"]} if "quantitative_is_assay" in conv else {}),
         },
     }
 
@@ -7074,7 +7666,7 @@ Co-Elution Purity Alerts on Major Peaks:
 Task:
 1. For EVERY peak in `Unassigned Peaks`, deduce the most chemically plausible 2D structure derived from the reactants, reagents, coupling additives (e.g., HATU->TMU/HOAt/guanidinylated amine, Pd/phosphine->ligand oxide, Boc cleavage, ester/halide hydrolysis or alcoholysis/EtOAc solvolysis, oxidation/reduction, regioisomer, homocoupling/bis-alkylation dimer, or lab contaminant like DIPEA/DMAP/TPPO/DBP).
 2. CRITICAL MASS & ISOTOPE CONSTRAINT: Calculate the exact monoisotopic mass and halogen count (Cl, Br, B, F, N) carefully so your `smiles` matches the peak's observed MS1 adduct m/z within <= 15 ppm AND matches the observed M+2 halogen envelope (e.g. Br2 triplet vs Br1 doublet vs non-halogenated). Provide a distinct `backup_smiles` structural isomer if one exists, or repeat `smiles`.
-3. Choose `role` strictly from: ["Product", "Byproduct", "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent"].
+3. Choose `role` strictly from: ["Product", "Byproduct", "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent", "Internal Standard"]. Use "Internal Standard" only for a structure already configured with that role in the reaction table.
 4. Summarize any co-eluting minor species in `coelution_notes` (1 concise sentence per impure peak)."""
 
     model_candidates = [globals().get("GEMINI_MODEL", "gemini-4-neon"), QC_MODEL_DEFAULT, QC_FALLBACK_MODEL]
@@ -7109,7 +7701,11 @@ Task:
         raw_json = raw_json.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     parsed = json.loads(raw_json)
 
-    valid_roles = {"Product", "Byproduct", "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent"}
+    valid_roles = {"Product", "Byproduct", "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent", "Internal Standard"}
+    configured_standards = {
+        _canonical_smiles_safe(smi) for _, role, smi in _get_live_candidates_list()
+        if role == "Internal Standard"
+    }
     target_pids = {d["peak_id"] for d in unknown_dossiers}
     p_ids, names, smis, roles, rationales = [], [], [], [], {}
     rejected = []
@@ -7137,6 +7733,9 @@ Task:
         role_clean = item.get("role", "Byproduct")
         if role_clean not in valid_roles:
             role_clean = "Byproduct"
+        if role_clean == "Internal Standard" and chosen_meta["clean_smiles"] not in configured_standards:
+            rejected.append({"peak_id": p_id, "reason": "Internal Standard is not configured in the reaction table."})
+            continue
         disp_name = f"{item.get('compound_name', 'Elucidated Impurity').strip()} [Elucidated]"
         p_ids.append(p_id)
         names.append(disp_name)
@@ -7191,6 +7790,8 @@ CELL6_TOOLS = [
     refit_chromatogram_peaks,
     run_autonomous_vision_qc,
     run_autonomous_unknown_elucidation,
+    calibrate_rrf_from_standard_mzml,
+    update_quantitation_settings,
 ]
 
 print(f"✅ Cell 4 ready: {len(CELL6_TOOLS)} unified Crude Reaction RDKit, bleed-aware MS1, surgical Vision QC & Stage 4 Elucidation tools loaded!")
@@ -7841,6 +8442,7 @@ def _apply_verified_assignment_in_place(peak_id: int, name: str, role: str, gate
             f"{name} ({role}) [{top_a['adduct']}: {top_a['obs_mz']:.4f} m/z ({top_a['ppm']:+.1f} ppm)]"
         )
         detected_df.loc[row_mask, "Confidence (%)"] = f"{conf_score:.1f}% ({evidence_str})"
+    apply_is_quantitation_to_detected_df()
     return conf_score, evidence_str
 
 
@@ -7949,7 +8551,8 @@ def auto_assign_unassigned_peaks_with_gemini(
                 "2. Trust the pre-calculated `neutral_exact_mass_hints` and `adduct_and_charge_spacing_flags` ([M+2H]2+ Δ0.5017 Da, [M+H]+/[M+Na]+ +21.9819 Da, [M+H]+/[M+ACN+H]+ +41.0265 Da, halogen M+2/triplet flags, and ΔM to known species).\n"
                 "3. Consider regioisomers, unreduced intermediates (imines, active esters), over-reaction dimers/bis-adducts, solvolysis/esterification/acylation, Boc/ester cleavage, oxidation/deoxygenation, protodehalogenation/protodeboronation, and reagent/ligand/catalyst degradants.\n"
                 "4. Verify atom counts so RDKit `ExactMolWt(smiles)` matches the peak's `neutral_exact_mass_da` within ±0.015 Da! Do NOT guess a structure whose exact mass differs from the observed MS1 ions.\n"
-                "5. Set `role` strictly to one of: ['Product', 'Byproduct', 'Reactant', 'Reagent', 'Catalyst', 'Ligand', 'Base', 'Solvent']."
+                "5. Set `role` strictly to one of: ['Product', 'Byproduct', 'Reactant', 'Reagent', 'Catalyst', 'Ligand', 'Base', 'Solvent', 'Internal Standard'].\n"
+                "6. Never invent an Internal Standard. Only use this role for the same structure already supplied with that role in the reaction table."
             )
 
             model_chain = list(dict.fromkeys([
@@ -7997,7 +8600,8 @@ def auto_assign_unassigned_peaks_with_gemini(
                 if raw_json.startswith("```"):
                     raw_json = raw_json.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
                 parsed = json.loads(raw_json)
-                valid_roles = {"Product", "Byproduct", "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent"}
+                valid_roles = {"Product", "Byproduct", "Reactant", "Reagent", "Catalyst", "Ligand", "Base", "Solvent", "Internal Standard"}
+                existing_standards = {s["smiles"]: s["name"] for s in existing_table_species if s["role"] == "Internal Standard"}
                 target_set = set(remaining_for_gemini)
                 seen_pids = set()
                 verified_table_batch = []
@@ -8023,6 +8627,16 @@ def auto_assign_unassigned_peaks_with_gemini(
                         role_clean = "Byproduct"
                     raw_name = str(cand.get("name", "Elucidated Impurity")).strip()
                     disp_name = raw_name if "[Elucidated]" in raw_name else f"{raw_name} [Elucidated]"
+                    if role_clean == "Internal Standard":
+                        if gate_info["canonical_smiles"] not in existing_standards:
+                            gemini_rejected.append({
+                                "peak_id": p_id,
+                                "proposed_name": raw_name,
+                                "proposed_smiles": cand.get("smiles", ""),
+                                "reason": "Internal Standard must already be present in the reaction table.",
+                            })
+                            continue
+                        disp_name = existing_standards[gate_info["canonical_smiles"]]
                     rationale_txt = str(cand.get("rationale", "")).strip()
 
                     verified_entry = {
@@ -8226,6 +8840,13 @@ def run_live_vision_qc_loop(
         reason = decision.get("reason", "")
         visual_notes = decision.get("visual_notes", "")
         next_params = decision.get("next_params", {}) or {}
+        is_gate_ok = (not metrics.get("is_quant_enabled", False)) or (
+            metrics.get("is_peak_found", False) and metrics.get("is_peak_pure", False)
+        )
+        if status == "PASS" and not is_gate_ok:
+            status = "RETRY"
+            reason = f"IS purity gate: the internal standard must be detected and spectrally pure. {reason}".strip()
+            decision = {**decision, "status": status, "reason": reason}
 
         history.append({"step": step, "model": active_model, "params": dict(params), "metrics": metrics, "decision": decision})
         with wb_qc_log_out:
@@ -8245,6 +8866,7 @@ def run_live_vision_qc_loop(
             and metrics["ballooning_peaks"] == 0
             and metrics["unassigned_noise_peaks"] == 0
             and len(unattempted_seeds) == 0
+            and is_gate_ok
         )
         if status == "PASS" and hard_pass:
             _set_qc_badge(f"✅ Vision QC PASS ({active_model} • Step {step}/{n_max} • {metrics['n_peaks']} peaks)", "pass")
@@ -8448,9 +9070,50 @@ def _wb_peak_label(p_id: int) -> str:
     return f"Peak {p_id}"
 
 
+def _wb_assay_pct(value, missing="N/A") -> str:
+    return f"{value:.1f}%" if value is not None and math.isfinite(value) else missing
+
+
+def _build_assay_bar_html(assay: dict) -> str:
+    if not assay.get("is_detected"):
+        return (
+            "<div style='color:#fde68a;background:#422d19;border:1px solid #8b5b25;"
+            "border-radius:8px;padding:6px 10px;margin-bottom:8px;font-size:11.5px;'>"
+            "⚠️ IS Mode Enabled: Internal Standard peak not detected — showing qualitative Area% only.</div>"
+        )
+    total = assay.get("total_est_mass_balance_pct")
+    cal = assay.get("calibrated_mass_balance_pct")
+    if total is not None and 95 <= total <= 105:
+        balance_color = "#86efac"
+    elif total is not None and 85 <= total < 95:
+        balance_color = "#fde68a"
+    else:
+        balance_color = "#fda4af"
+    purity_warning = (
+        "<span style='color:#fde68a;background:#422d19;border:1px solid #8b5b25;"
+        "border-radius:5px;padding:2px 6px;font-weight:700;'>⚠️ IS Co-Eluting!</span>"
+        if assay.get("is_peak_pure") is False else ""
+    )
+    area = html.escape(str(assay.get("area_source", "tic")).upper())
+    conversion = _wb_assay_pct(assay.get("true_sm_conversion_pct"), "Uncal. SM")
+    return (
+        "<div style='display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:rgba(49,46,129,0.30);"
+        "border:1px solid rgba(129,140,248,0.55);border-radius:8px;padding:6px 10px;"
+        "margin-bottom:8px;color:#e0e7ff;font-size:11.5px;'>"
+        f"<b>⚖️ IS Assay ({area})</b>"
+        f"<span>🎯 Yield: {_wb_assay_pct(assay.get('product_assay_yield_pct'))}</span>"
+        f"<span>🧪 True Conv: {conversion}</span>"
+        f"<span style='color:{balance_color};font-weight:700;'>📦 Mass Balance: {_wb_assay_pct(total)} (Cal: {_wb_assay_pct(cal)})</span>"
+        f"{purity_warning}<span style='color:#a5b4fc;'>MS1-only: verify ESI+ linear range</span></div>"
+    )
+
+
 def _build_banner_html() -> str:
     if len(detected_df) == 0:
-        return "<div style='color:#94a3b8;padding:6px 10px;font-size:12.5px;'>No peaks fitted yet. Configure <b>🧪 2. Reaction Setup</b> and click <b>🚀 Run End-to-End</b> above.</div>"
+        return (
+            "<div style='color:#94a3b8;padding:6px 10px;font-size:12.5px;'>No peaks fitted yet. Configure <b>🧪 2. Reaction Setup</b> and click <b>🚀 Run End-to-End</b> above.</div>"
+            + (_build_assay_bar_html({}) if QUANT_CONFIG.get("enabled") else "")
+        )
     conv = calculate_crude_reaction_conversion_summary()
     rt = conv.get("role_area_percentages", {})
     badges = [
@@ -8460,6 +9123,7 @@ def _build_banner_html() -> str:
         ("Catalyst",   "⚡ Cat",  "rgba(168,85,247,0.16)",  "#d8b4fe", "rgba(168,85,247,0.45)"),
         ("Ligand",     "🔗 Lig",  "rgba(236,72,153,0.16)",  "#f9a8d4", "rgba(236,72,153,0.45)"),
         ("Base",       "🟠 Base", "rgba(251,146,60,0.16)",  "#fdba74", "rgba(251,146,60,0.45)"),
+        ("Internal Standard", "⚖️ IS", "rgba(99,102,241,0.20)", "#a5b4fc", "rgba(99,102,241,0.55)"),
         ("Unassigned", "❓ Unass","rgba(148,163,184,0.18)", "#cbd5e1", "rgba(148,163,184,0.40)"),
     ]
     pills = "".join(
@@ -8467,13 +9131,28 @@ def _build_banner_html() -> str:
         for key, lbl, bg, fg, bd in badges
         if key in ("Product", "Reactant", "Byproduct", "Unassigned") or rt.get(key, 0.0) > 0.0
     )
-    return (
+    area_bar = (
         "<div style='display:flex;flex-wrap:wrap;gap:7px;align-items:center;background:rgba(15,23,42,0.88);"
         "border:1px solid rgba(56,189,248,0.28);border-radius:10px;padding:7px 11px;margin-bottom:8px;'>"
         f"<span style='font-weight:700;font-size:12.5px;color:#f8fafc;'>⚗️ Live TIC:</span>{pills}"
         f"<span style='margin-left:auto;font-size:11.5px;color:#cbd5e1;'>"
         f"<b>Conv:</b> {conv.get('estimated_sm_conversion_pct', 0.0):.1f}% &nbsp;|&nbsp; "
         f"<b>Selectivity:</b> {conv.get('estimated_product_selectivity_among_reacting_species_pct', 0.0):.1f}%</span></div>"
+    )
+    assay = conv.get("quantitative_is_assay")
+    return area_bar + (_build_assay_bar_html(assay) if assay is not None else "")
+
+
+def _wb_assay_hover_html(peak_row) -> str:
+    if not QUANT_CONFIG.get("enabled"):
+        return ""
+    assay_yield = html.escape(str(peak_row.get("Assay Yield (%)", "N/A")))
+    rrf = html.escape(str(peak_row.get("RRF", "N/A")))
+    mmol = html.escape(str(peak_row.get("Calc. mmol", "N/A")))
+    return (
+        "<div style='color:#c7d2fe;background:rgba(99,102,241,0.16);border:1px solid rgba(129,140,248,0.45);"
+        "border-radius:6px;padding:3px 6px;margin:4px 0;font-size:10.5px;'>"
+        f"<b>Assay Yield:</b> {assay_yield} | <b>RRF:</b> {rrf} | <b>Calc. mmol:</b> {mmol}</div>"
     )
 
 
@@ -8535,6 +9214,7 @@ def _build_chromatogram_iframe_html(height_px: int = 590) -> str:
                 f"Peak {p_id} ({rt_apex:.1f}s): {html.escape(assign['display_name'])}</div>{hal_badge}{rat_html}"
                 f"<div style='font-size:11px;color:#cbd5e1;margin:4px 0;'><b>{assign.get('formula', 'N/A')}</b> | Area: {norm_area} | "
                 f"<span style='color:#4ade80;font-weight:700;'>{assign['confidence']:.1f}%</span></div>"
+                f"{_wb_assay_hover_html(peak_row)}"
                 f"<div style='text-align:left;background:rgba(34,197,94,0.10);border:1px solid rgba(74,222,128,0.30);border-radius:6px;padding:4px 7px;margin:4px 0;color:#4ade80;font-size:10.5px;'>"
                 f"<b>✓ Detected Ions:</b><br>{detected_lines}</div>"
                 f"<div style='text-align:left;background:rgba(251,146,60,0.10);border:1px solid rgba(251,146,60,0.30);border-radius:6px;padding:3px 7px;margin-bottom:6px;color:#fb923c;font-size:9.5px;'>"
@@ -8546,7 +9226,8 @@ def _build_chromatogram_iframe_html(height_px: int = 590) -> str:
             hover_cards[p_id] = (
                 f"<div style='border:2px solid {p_col};border-radius:8px;background:rgba(15,23,42,0.96);padding:8px 12px;color:#e2e8f0;min-width:185px;'>"
                 f"<div style='font-weight:700;font-size:12px;border-bottom:1px solid #334155;padding-bottom:3px;margin-bottom:5px;'>Peak {p_id} ({rt_apex:.1f}s) — Unassigned</div>"
-                f"<div style='font-size:11px;color:#cbd5e1;'><b>Area:</b> {norm_area}<br><b>Top m/z:</b><br>{'<br>'.join(dom_tokens[:4]) or 'N/A'}</div></div>"
+                f"<div style='font-size:11px;color:#cbd5e1;'><b>Area:</b> {norm_area}<br><b>Top m/z:</b><br>{'<br>'.join(dom_tokens[:4]) or 'N/A'}</div>"
+                f"{_wb_assay_hover_html(peak_row)}</div>"
             )
 
     fig = go.Figure()
@@ -8707,6 +9388,171 @@ tab1_upload_ui.add_class("lcms-wb-panel")
 btn_save_and_run_e2e = widgets.Button(description="🚀 Predict & Run End-to-End", button_style="danger", layout=widgets.Layout(width="225px", height="34px"))
 status_output.add_class("lcms-wb-status")
 
+_quant_label_style = {"description_width": "initial"}
+chk_quant_enable = widgets.Checkbox(description="Enable IS Solution Yield Mode (MS1)", indent=False)
+dd_rrf_basis = widgets.Dropdown(options=[("Molar RRF", "molar"), ("Weight RRF (mg)", "weight")], layout=widgets.Layout(width="155px"))
+dd_area_src = widgets.Dropdown(options=[("Deconvoluted TIC", "tic"), ("Deconvoluted Primary-Adduct EIC", "base_eic")], layout=widgets.Layout(width="295px"))
+btn_recalc_quant = widgets.Button(description="⚖️ Recalculate Assay Yields", layout=widgets.Layout(width="220px"))
+dd_lr_select = widgets.Dropdown(description="Limiting reactant:", style=_quant_label_style, layout=widgets.Layout(width="350px"))
+num_lr_chg = widgets.FloatText(value=1.0, description="LR Charge:", style=_quant_label_style, layout=widgets.Layout(width="145px"))
+num_is_chg = widgets.FloatText(value=0.20, description="IS Charge:", style=_quant_label_style, layout=widgets.Layout(width="145px"))
+dd_chg_unit = widgets.Dropdown(options=["mmol", "mg"], layout=widgets.Layout(width="85px"))
+chk_est_uncal = widgets.Checkbox(description="Estimate uncalibrated byproducts at RRF = 1.0", indent=False, layout=widgets.Layout(width="350px"))
+quant_equiv_badge = widgets.HTML()
+dd_cal_mzml = widgets.Dropdown(description="Calibration standard:", style=_quant_label_style, layout=widgets.Layout(width="315px"))
+num_cal_is = widgets.FloatText(value=0.20, description="Std IS:", style=_quant_label_style, layout=widgets.Layout(width="125px"))
+txt_cal_charges = widgets.Text(placeholder='{"Target Product": 0.20, "Reactant": 0.20}', layout=widgets.Layout(width="295px"))
+btn_cal_rrf = widgets.Button(description="📐 Auto-Calibrate RRFs", layout=widgets.Layout(width="195px"))
+cal_status_html = widgets.HTML()
+_quant_row_layout = widgets.Layout(gap="6px", flex_flow="row wrap", align_items="center")
+quant_accordion = widgets.Accordion(children=[widgets.VBox([
+    widgets.HBox([chk_quant_enable, dd_rrf_basis, dd_area_src, btn_recalc_quant], layout=_quant_row_layout),
+    widgets.HBox([dd_lr_select, num_lr_chg, num_is_chg, dd_chg_unit, chk_est_uncal], layout=_quant_row_layout),
+    quant_equiv_badge,
+    widgets.HBox([dd_cal_mzml, num_cal_is, txt_cal_charges, btn_cal_rrf], layout=_quant_row_layout),
+    cal_status_html,
+])], selected_index=None)
+quant_accordion.set_title(0, "⚖️ Quantitative Assay Setup (Optional Internal Standard & RRF — MS1)")
+
+_quant_controls = {
+    "enabled": chk_quant_enable, "rrf_basis": dd_rrf_basis, "area_source": dd_area_src,
+    "lr_charge": num_lr_chg, "is_charge": num_is_chg, "charge_unit": dd_chg_unit,
+    "estimate_uncal_at_1": chk_est_uncal,
+}
+_quant_syncing = False
+
+
+def _sync_quant_controls_from_ui(change=None, *, files=None):
+    """Update assay settings and dependent controls without re-fitting or redrawing the chromatogram."""
+    global _quant_syncing
+    if _quant_syncing:
+        return
+    _quant_syncing = True
+    try:
+        QUANT_CONFIG.update({key: control.value for key, control in _quant_controls.items()})
+        table_meta = get_quant_metadata_from_table()
+        reactants = tuple(
+            (meta["name"] or smi, smi) for smi, meta in table_meta.items()
+            if meta["role"] == "Reactant" and meta.get("row_count", 1) == 1
+        )
+        lr_options = (("Select limiting reactant", ""),) + reactants
+        selected = QUANT_CONFIG.get("limiting_reactant_smi", "")
+        if dd_lr_select.options != lr_options:
+            dd_lr_select.options = lr_options
+        if isinstance(change, dict) and change.get("owner") is dd_lr_select:
+            selected = dd_lr_select.value
+        if selected not in {smi for _, smi in reactants}:
+            selected = reactants[0][1] if len(reactants) == 1 else ""
+        dd_lr_select.value = QUANT_CONFIG["limiting_reactant_smi"] = selected
+
+        if files is not None:
+            file_options = (("Select a standard .mzML", None),) + tuple((path, path) for path in files)
+            if dd_cal_mzml.options != file_options:
+                previous = dd_cal_mzml.value
+                dd_cal_mzml.options = file_options
+                dd_cal_mzml.value = previous if previous in files else None
+
+        standards = {
+            smi: meta for smi, meta in table_meta.items()
+            if meta.get("is_row_count", int(meta["role"] == "Internal Standard"))
+        }
+        if not standards:
+            badge_text, badge_color = "⚠️ Add a species row with Role = Internal Standard.", "#fde68a"
+        elif len(standards) > 1 or any(meta.get("row_count", 1) > 1 for meta in standards.values()):
+            badge_text, badge_color = "⚠️ Configure exactly one non-duplicate Internal Standard row.", "#fde68a"
+        else:
+            is_smi, is_meta = next(iter(standards.items()))
+            is_name = html.escape(is_meta["name"] or is_smi)
+            lr_mmol, is_mmol, q_is_equiv, _, _ = _resolve_lr_and_is_mmol(table_meta)
+            if lr_mmol > 0 and is_mmol > 0:
+                badge_text = f"⚖️ IS: {is_name} · LR: {lr_mmol:.4g} mmol · IS: {is_mmol:.4g} mmol · q_IS: {q_is_equiv:.4g} eq."
+                badge_color = "#c7d2fe"
+            else:
+                badge_text = f"⚠️ IS: {is_name}. Select a limiting reactant and enter positive LR and IS charges."
+                badge_color = "#fde68a"
+        quant_equiv_badge.value = f"<span style='color:{badge_color};font-size:11.5px;'>{badge_text}</span>"
+    finally:
+        _quant_syncing = False
+
+
+def _sync_quant_widgets_from_config():
+    """Keep Copilot settings from being overwritten by old widget values on the next fit."""
+    global _quant_syncing
+    _quant_syncing = True
+    try:
+        for key, control in _quant_controls.items():
+            control.value = QUANT_CONFIG[key]
+    finally:
+        _quant_syncing = False
+    _sync_quant_controls_from_ui()
+
+
+def _refresh_workbench_assay(_=None):
+    _sync_quant_controls_from_ui()
+    apply_is_quantitation_to_detected_df()
+    _refresh_detected_table_output()
+    banner_html_widget.value = _build_banner_html()
+    render_active_left_view()
+
+
+def _on_calibrate_rrf_clicked(_):
+    _sync_quant_controls_from_ui()
+    if not dd_cal_mzml.value:
+        cal_status_html.value = "<span style='color:#fde68a;'>Select a standard .mzML file to calibrate.</span>"
+        return
+    btn_cal_rrf.disabled = True
+    try:
+        result = calibrate_rrf_from_standard_mzml(
+            dd_cal_mzml.value, num_cal_is.value, txt_cal_charges.value,
+            charge_unit=dd_chg_unit.value, area_source=dd_area_src.value,
+        )
+        text = json.dumps(_sanitize_for_json(result), indent=2, ensure_ascii=False)
+        cal_status_html.value = f"<pre style='color:#c7d2fe;white-space:pre-wrap;margin:4px 0;'>{html.escape(text)}</pre>"
+    except Exception as exc:
+        cal_status_html.value = f"<span style='color:#fda4af;'>Calibration failed: {html.escape(str(exc))}</span>"
+    finally:
+        btn_cal_rrf.disabled = False
+
+
+def _on_quant_table_rows_changed(change):
+    """Observe name, role, and structure edits only on rows still in the candidate table."""
+    old_rows = change["old"][1:]
+    new_rows = change["new"][1:]
+    for row in old_rows:
+        if row not in new_rows:
+            for field in row.children[1:4]:
+                field.unobserve(_sync_quant_controls_from_ui, names="value")
+    for row in new_rows:
+        if row not in old_rows:
+            for field in row.children[1:4]:
+                field.observe(_sync_quant_controls_from_ui, names="value")
+    _sync_quant_controls_from_ui()
+
+
+for _control in (*_quant_controls.values(), dd_lr_select, dd_cal_mzml, num_cal_is, txt_cal_charges):
+    _control.observe(_sync_quant_controls_from_ui, names="value")
+btn_recalc_quant.on_click(_refresh_workbench_assay)
+btn_cal_rrf.on_click(_on_calibrate_rrf_clicked)
+
+# Cell 5 already owns the prediction callback; this callback only synchronizes the panel.
+_old_quant_predict_sync = getattr(btn_predict, "_wb_quant_sync", None)
+if _old_quant_predict_sync is not None:
+    btn_predict.on_click(_old_quant_predict_sync, remove=True)
+btn_predict.on_click(_sync_quant_controls_from_ui)
+btn_predict._wb_quant_sync = _sync_quant_controls_from_ui
+
+_old_quant_table_sync = getattr(table_container, "_wb_quant_rows_sync", None)
+if _old_quant_table_sync is not None:
+    table_container.unobserve(_old_quant_table_sync, names="children")
+    for _row in table_container.children[1:]:
+        for _field in _row.children[1:4]:
+            _field.unobserve(_old_quant_predict_sync, names="value")
+table_container.observe(_on_quant_table_rows_changed, names="children")
+table_container._wb_quant_rows_sync = _on_quant_table_rows_changed
+_sync_quant_widgets_from_config()
+_on_quant_table_rows_changed({"old": (), "new": table_container.children})
+_sync_quant_controls_from_ui(files=_init_files)
+
 
 def _fast_clear_table(_=None):
     """Clears both the visible table and any backing store read by `get_candidates_from_table()`."""
@@ -8727,6 +9573,7 @@ def _fast_clear_table(_=None):
         table_container.children = (table_container.children[0],) if len(table_container.children) > 0 else ()
     globals().setdefault("_species_rationales", {}).clear()
     _mark_reaction_dirty()
+    _sync_quant_controls_from_ui()
 
     for out_w in (gallery_output, scheme_output, status_output):
         if out_w is not None:
@@ -8845,6 +9692,7 @@ def _smart_add_typed_handler(btn):
                 f"<div style='color:#86efac;font-size:12.5px;'>✅ Added <b>{html.escape(raw_text)}</b> "
                 f"(via <b>{source}</b>) → <code>{html.escape(resolved_smi)}</code></div>"
             ))
+        _sync_quant_controls_from_ui()
         _update_top_header()
     finally:
         btn_add_typed.disabled = False
@@ -8862,6 +9710,7 @@ tab2_reaction_ui = widgets.VBox([
     widgets.HBox([quick_input_text, quick_input_role, btn_add_typed, btn_add_drawn, btn_toggle_ketcher, btn_refresh_gallery, btn_clear_inputs], layout=widgets.Layout(gap="6px", flex_flow="row wrap")),
     ketcher_box,
     status_output,
+    quant_accordion,
     table_container,
     gallery_output,
 ], layout=widgets.Layout(width="100%"))
@@ -8921,6 +9770,7 @@ wb_reset_btn = widgets.Button(description="Reset", icon="refresh", button_style=
 
 quick_prompts = [
     ("Conversion", "Summarize reaction conversion, LCAP% yield, unreacted SM, and main byproducts."),
+    ("⚖️ Assay & Mass Balance", "Compare true IS solution assay yield, true SM conversion, and mass balance against qualitative Area%, verify IS peak purity, and flag any missing mass balance."),
     ("Peak Purity", "Check peak purity and co-elution across the major peaks, especially the Target Product."),
     ("Purification (Rs)", "Evaluate chromatographic resolution (Rs), tailing factors (Tf), and prep-HPLC/flash purification strategy."),
     ("Verify Halogens", "Verify which peak(s) show 79Br/81Br or 35Cl/37Cl isotope envelopes quantitatively."),
@@ -8945,7 +9795,7 @@ wb_chat_session, wb_active_model, wb_context_sig, wb_history = None, None, "", [
 
 
 def _wb_system_instruction() -> str:
-    conv = calculate_crude_reaction_conversion_summary() if len(detected_df) else {}
+    conv = calculate_crude_reaction_conversion_summary() if len(detected_df) or QUANT_CONFIG.get("enabled") else {}
     return (
         "You are an expert medicinal and process chemistry LC-MS analytical copilot embedded beside the user's live chromatogram.\n\n"
         f"### Active Dataset: `{mzml_filename}`\n"
@@ -8954,16 +9804,23 @@ def _wb_system_instruction() -> str:
         f"### Live TIC Breakdown:\n{json.dumps(_sanitize_for_json(conv.get('role_area_percentages', {})))} | "
         f"Est. SM Conversion: {conv.get('estimated_sm_conversion_pct', 0)}% | "
         f"Est. Selectivity: {conv.get('estimated_product_selectivity_among_reacting_species_pct', 0)}%\n\n"
+        f"### quantitative_is_assay (MS1 only):\n{json.dumps(_sanitize_for_json(conv.get('quantitative_is_assay')))}\n\n"
         "### Guidelines:\n"
         "1. Answer concisely and quantitatively with exact m/z values, ppm errors, RTs, and LCAP% areas.\n"
         "2. Place any `[[MOL_IMG_N]]` token on its own line so 2D SVG structure cards render inline.\n"
-        "3. Use `assign_peaks_and_replot_chromatogram`, `auto_assign_unassigned_peaks_with_gemini`, `refit_chromatogram_peaks`, `run_autonomous_vision_qc`, and `update_lcms_plot` to update the live workbench directly."
+        "3. Use `assign_peaks_and_replot_chromatogram`, `auto_assign_unassigned_peaks_with_gemini`, `refit_chromatogram_peaks`, "
+        "`run_autonomous_vision_qc`, `update_lcms_plot`, `calibrate_rrf_from_standard_mzml`, and `update_quantitation_settings` to update the live workbench directly.\n"
+        "4. Distinguish qualitative TIC Area% from IS assay yield and true starting-material conversion. "
+        "Do not report true assay values if the IS is missing, and state that quantitative MS1 results require calibration in the ESI+ linear range."
     )
 
 
 def _current_context_signature() -> str:
     p_sig = [(int(r["peak_id"]), round(float(r["retention_time"]), 1), str(r.get("Assignment", ""))) for _, r in detected_df.iterrows()] if len(detected_df) else []
-    return json.dumps({"file": mzml_filename, "cands": len(get_candidates_from_table()), "peaks": p_sig}, sort_keys=True)
+    context = {"file": mzml_filename, "cands": len(get_candidates_from_table()), "peaks": p_sig}
+    if QUANT_CONFIG.get("enabled"):
+        context["assay"] = {**QUANT_CONFIG, "species_quant": get_quant_metadata_from_table()}
+    return json.dumps(_sanitize_for_json(context), sort_keys=True)
 
 
 def _ensure_wb_chat(force_clear_history: bool = False):
@@ -9147,6 +10004,7 @@ def run_end_to_end_pipeline(_=None):
     """Single-entry 4-stage pipeline: Predict Species -> Deconvolute -> Vision QC -> Post-QC Unknown Elucidation."""
     btn_run_e2e.disabled = btn_save_and_run_e2e.disabled = wb_vision_btn.disabled = True
     try:
+        _sync_quant_controls_from_ui()
         sel_file = mzml_dropdown.value
         if (hplc_df is None or mzml_filename != sel_file) and sel_file and os.path.exists(sel_file):
             _update_top_header("⏳ Loading .mzML scans...")
@@ -9170,6 +10028,7 @@ def run_end_to_end_pipeline(_=None):
                 return
 
         # Stage 2: Adaptive Peak Deconvolution & Isotope Scoring
+        _sync_quant_controls_from_ui()
         _update_top_header("2/4 📈 Running adaptive peak deconvolution...")
         _set_qc_badge("2/4 Fitting & scoring MS1 peaks...", "run")
         run_unified_pipeline(
@@ -9198,13 +10057,23 @@ def run_end_to_end_pipeline(_=None):
         dec = history[-1].get("decision", {}) if history else {}
         conv = calculate_crude_reaction_conversion_summary()
         role_pcts = conv.get("role_area_percentages", {})
+        assay = conv.get("quantitative_is_assay", {})
+        assay_line = ""
+        if assay.get("is_detected"):
+            assay_line = (
+                f"- **Quantitative IS Assay (MS1):** Yield `{_wb_assay_pct(assay.get('product_assay_yield_pct'))}` | "
+                f"True conversion `{_wb_assay_pct(assay.get('true_sm_conversion_pct'), 'Uncal. SM')}` | "
+                f"Mass balance `{_wb_assay_pct(assay.get('total_est_mass_balance_pct'))}` "
+                f"(calibrated `{_wb_assay_pct(assay.get('calibrated_mass_balance_pct'))}`)\n"
+            )
         wb_history.append((
             "model",
             f"🚀 **End-to-End Analysis Ready (`{os.path.basename(str(mzml_filename))}`)**\n"
             f"- **Vision QC:** `{dec.get('status', 'DONE')}` in {len(history)} step(s) — {dec.get('reason', '')}\n"
             f"- **Assay Breakdown:** `{len(detected_df)}` peaks | **Conv:** `{conv.get('estimated_sm_conversion_pct', 0):.1f}%` | "
             f"**Target Product:** `{role_pcts.get('Product', 0):.1f}%` | **Byproducts:** `{role_pcts.get('Byproduct', 0):.1f}%` | "
-            f"**Unassigned:** `{role_pcts.get('Unassigned', 0):.1f}%`\n\n"
+            f"**Unassigned:** `{role_pcts.get('Unassigned', 0):.1f}%`\n"
+            f"{assay_line}\n"
             f"{eluc_res.get('summary_markdown', '')}",
         ))
         _render_wb_history()
@@ -9231,6 +10100,7 @@ def _on_refresh_files_clicked(_):
     try:
         cur = mzml_dropdown.value
         files_now = get_available_mzml_files()
+        _sync_quant_controls_from_ui(files=files_now)
         mzml_dropdown.options = files_now or ["(No .mzML files found)"]
         if cur in files_now:
             mzml_dropdown.value = cur
@@ -9251,7 +10121,9 @@ def _on_mzml_uploaded(change):
         f.write(content)
     _suppress_dd_observer[0] = True
     try:
-        mzml_dropdown.options = get_available_mzml_files()
+        files_now = get_available_mzml_files()
+        _sync_quant_controls_from_ui(files=files_now)
+        mzml_dropdown.options = files_now
         mzml_dropdown.value = safe_name
     finally:
         _suppress_dd_observer[0] = False
