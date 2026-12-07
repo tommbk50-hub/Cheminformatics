@@ -64,6 +64,7 @@ class QuantitationToolsTest(unittest.TestCase):
             "get_quant_metadata_from_table": lambda: self.meta,
             "table_container": SimpleNamespace(children=[None, self.row]),
             "QUANT_CONFIG": self.config,
+            "_STANDARD_RRF_PROVENANCE": {},
             "extract_role_label": lambda a: a["role"],
             "apply_is_quantitation_to_detected_df": Mock(),
             "_refresh_detected_table_output": Mock(),
@@ -88,6 +89,9 @@ class QuantitationToolsTest(unittest.TestCase):
         self.ns["peak_assignments"] = {
             pid: {"smiles": smi, "role": role} for pid, (role, smi, _, _) in enumerate(peak_data, 1)
         }
+        # Keep legacy qualitative role inference without excluding a real
+        # table-configured byproduct from the quantitative balance.
+        self.ns["extract_role_label"] = lambda a: "Ligand" if a["smiles"] == "COC" else a["role"]
         self.ns["detected_df"] = Rows([
             {"peak_id": pid, "retention_time": pid * 10.0, "normalised area": f"{area}%", "Assay Yield (%)": value}
             for pid, (_, _, area, value) in enumerate(peak_data, 1)
@@ -96,7 +100,7 @@ class QuantitationToolsTest(unittest.TestCase):
             "is_detected": True, "is_peak_id": 1, "lr_smiles": "CCO", "q_is_equiv": 0.2,
         }
         summary = self.ns["calculate_crude_reaction_conversion_summary"]()
-        self.assertEqual(summary["estimated_sm_conversion_pct"], 60)
+        self.assertEqual(summary["estimated_sm_conversion_pct"], 55.56)
         assay = summary["quantitative_is_assay"]
         self.assertEqual(assay["remaining_lr_assay_pct"], 15)
         self.assertEqual(assay["true_sm_conversion_pct"], 85)
@@ -148,6 +152,8 @@ class QuantitationToolsTest(unittest.TestCase):
         self.assertAlmostEqual(result["calibrated"][0]["rrf_weight"], 1.0)
         self.assertAlmostEqual(float(self.row.children[5].value), 1.0)
         self.assertTrue(self.config["species_quant"]["CCBr"]["calibrated"])
+        self.assertEqual(ns["_STANDARD_RRF_PROVENANCE"]["CCBr"]["area_source"], "base_eic")
+        self.assertIn("will not contribute", result["warning"])
         for key, value in original.items():
             self.assertIs(ns[key], value)
         self.assertEqual(ns["prominence_input"].value, 0.50)
@@ -165,6 +171,7 @@ class QuantitationToolsTest(unittest.TestCase):
             _canonical_peak_name=lambda *_: "Spike", _get_active_tic_arrays=lambda: (None, None),
         )
         rows = Rows([{"peak_id": 1, "Role": "Internal Standard", "retention_time": 12, "scale": 2, "normalised area": "0.20%"}])
+        self.ns["apply_is_quantitation_to_detected_df"].return_value = {"is_peak_id": 1}
         extract = self.ns["_extract_agnostic_qc_metrics"]
         result = extract(rows)
         self.ns["check_peak_purity_and_coelution"].assert_called_once_with(1)
@@ -172,6 +179,30 @@ class QuantitationToolsTest(unittest.TestCase):
         self.assertTrue(result["is_peak_pure"])
         self.ns["check_peak_purity_and_coelution"].return_value = {"error": "too few scans"}
         self.assertFalse(extract(rows)["is_peak_pure"])
+        self.ns["check_peak_purity_and_coelution"].return_value = PURE
+        self.ns["apply_is_quantitation_to_detected_df"].return_value = {"is_peak_id": None}
+        self.assertFalse(extract(rows)["is_peak_found"])
+
+    def test_auto_calibrated_rrf_converts_basis_but_does_not_cross_area_sources(self):
+        cell5 = ast.parse(SOURCE.split("#@title 5.", 1)[1].split("\n", 1)[1].split("#@title 6.", 1)[0])
+        metadata_fn = next(node for node in cell5.body if isinstance(node, ast.FunctionDef) and node.name == "get_quant_metadata_from_table")
+        self.ns.update(_positive_quant_value=lambda x: (value if (value := optional_float(x)) and value > 0 else None),
+                       INTERNAL_STANDARD_ROLE="Internal Standard")
+        exec(compile(ast.Module(body=[metadata_fn], type_ignores=[]), str(EXPORT), "exec"), self.ns)
+        self.ns["_STANDARD_RRF_PROVENANCE"]["CCBr"] = {
+            "table_rrf": 1.0, "weight": 1.0, "molar": 3.0, "area_source": "tic",
+        }
+        self.row.children[5].value = "1"
+        read = lambda: self.ns["get_quant_metadata_from_table"]()["CCBr"]
+        self.assertEqual(read()["rrf"], 1.0)
+        self.config["rrf_basis"] = "molar"
+        self.assertEqual(read()["rrf"], 3.0)
+        self.assertEqual(self.row.children[5].value, "3")
+        self.config["area_source"] = "base_eic"
+        self.assertIsNone(read()["rrf"])
+        self.assertTrue(read()["invalid_rrf"])
+        self.row.children[5].value = "2"
+        self.assertEqual(read()["rrf"], 2.0)
 
 
 if __name__ == "__main__":

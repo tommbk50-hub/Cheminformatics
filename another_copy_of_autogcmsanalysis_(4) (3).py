@@ -2756,6 +2756,7 @@ def get_quant_metadata_from_table() -> dict:
     """
     metadata = {}
     configured = QUANT_CONFIG["species_quant"]
+    standard_rrfs = globals().get("_STANDARD_RRF_PROVENANCE", {})
     for row in table_container.children[1:]:
         cells = row.children
         smi = _canonical_smiles_safe(cells[3].value)
@@ -2770,6 +2771,19 @@ def get_quant_metadata_from_table() -> dict:
         saved = configured.get(smi, {})
         rrf_input = cells[5].value if len(cells) >= 8 else saved.get("rrf")
         rrf = _positive_quant_value(rrf_input)
+        provenance = standard_rrfs.get(smi)
+        if provenance and rrf == provenance["table_rrf"]:
+            # Convert known calibration factors when the display basis changes,
+            # but never transfer a factor between different detector area sources.
+            active_rrf = provenance[QUANT_CONFIG["rrf_basis"]]
+            formatted = format(active_rrf, ".12g")
+            if len(cells) >= 8 and formatted != cells[5].value:
+                cells[5].value = formatted
+                provenance["table_rrf"] = float(formatted)
+            rrf = active_rrf if provenance["area_source"] == QUANT_CONFIG["area_source"] else None
+        elif provenance:
+            # An explicit table edit supplies a new factor in the current basis/source.
+            standard_rrfs.pop(smi)
         stoich = _positive_quant_value(cells[6].value if len(cells) >= 8 else saved.get("stoich", 1.0)) or 0.0
         metadata[smi] = {
             "name": cells[1].value.strip() or smi, "role": role,
@@ -4199,7 +4213,8 @@ def apply_is_quantitation_to_detected_df() -> dict:
         entry = metadata.get(smi)
         role = assignment.get("role") or assignment.get("classification")
         area = _positive_quant_value(areas.get(peak_id))
-        if entry and entry["row_count"] == 1 and role == entry["role"] and area is not None:
+        if (entry and entry["row_count"] == 1 and role == entry["role"] and area is not None
+                and assignment.get("ms1_evidence_verified", True)):
             matched.append((peak_id, smi, role, area, entry))
     standards = [(pid, area) for pid, smi, role, area, _ in matched if smi == is_smiles and role == INTERNAL_STANDARD_ROLE]
     if len(standards) != 1:
@@ -4821,20 +4836,21 @@ def calculate_crude_reaction_conversion_summary() -> dict:
             "compound": name, "tic_area_pct": round(area_pct, 2)
         })
         if quant.get("is_detected"):
+            assay_role = assign.get("role") or assign.get("classification") or role
             raw = str(row.get("Assay Yield (%)", "")).lower()
             estimated = "(est)" in raw
             value = _parse_optional_float(raw.replace("(est)", "").strip().rstrip("%").strip())
             if value is None or not math.isfinite(value):
                 continue
-            if role == "Byproduct":
+            if assay_role == "Byproduct":
                 if not estimated:
                     calibrated_byproducts.append(value)
                 elif QUANT_CONFIG["estimate_uncal_at_1"]:
                     estimated_byproducts.append(value)
-            elif not estimated and role == "Product":
+            elif not estimated and assay_role == "Product":
                 product_yields.append(value)
             elif (
-                not estimated and role == "Reactant" and quant.get("lr_smiles")
+                not estimated and assay_role == "Reactant" and quant.get("lr_smiles")
                 and _assigned_peak_smiles(assign) == quant["lr_smiles"]
             ):
                 lr_yields.append(value)
@@ -4893,9 +4909,13 @@ def _resolve_quant_species(identifier: str, table_meta: dict) -> str:
     return smi if smi in table_meta and table_meta[smi].get("row_count", 1) == 1 else ""
 
 
+_STANDARD_RRF_PROVENANCE = globals().setdefault("_STANDARD_RRF_PROVENANCE", {})
+
+
 def _write_species_rrfs(updates: dict, table_meta: dict) -> None:
     quant_species = QUANT_CONFIG["species_quant"]
     for smi, rrf in updates.items():
+        _STANDARD_RRF_PROVENANCE.pop(smi, None)
         quant_species[smi] = {
             "rrf": rrf, "stoich": table_meta[smi]["stoich"], "calibrated": rrf is not None,
         }
@@ -4965,6 +4985,7 @@ def calibrate_rrf_from_standard_mzml(
         "current_prominence_val", "chrom_diag", "detected_df", "peak_assignments", "peak_ms1_spectra", "chrom",
         "AGENT_EXTRA_SEEDS", "AGENT_DROP_SEEDS", "AGENT_WINDOW_SCALE_CONSTRAINTS",
         "AGENT_MAX_SCALE_MULT", "AGENT_APEX_HALF_WIN", "output_area", "clear_output", "display",
+        "apply_is_quantitation_to_detected_df",
         *widget_names,
     )
     missing = object()
@@ -4976,7 +4997,10 @@ def calibrate_rrf_from_standard_mzml(
         for name in widget_names:
             if snapshot[name] is not missing:
                 ns[name] = SimpleNamespace(value=snapshot[name].value)
-        ns.update(output_area=contextlib.nullcontext(), clear_output=lambda **_: None, display=lambda *_: None)
+        ns.update(
+            output_area=contextlib.nullcontext(), clear_output=lambda **_: None, display=lambda *_: None,
+            apply_is_quantitation_to_detected_df=lambda: {},
+        )
         load_mzml_data(std_mzml_path)
         if not run_unified_pipeline(default_prominence, baseline_mode="Auto", detect_shoulders=True):
             return {"error": "Could not fit the calibration standard."}
@@ -5012,6 +5036,9 @@ def calibrate_rrf_from_standard_mzml(
             continue
         mw = Descriptors.MolWt(Chem.MolFromSmiles(smi))
         n_analyte = charge if charge_unit == "mmol" else charge / mw
+        if n_analyte <= 0:
+            skipped.append(name)
+            continue
         rrf_molar = (analyte_areas[0] / is_areas[0]) * (n_is / n_analyte)
         rrf_weight = rrf_molar * mw_is / mw
         if not all(math.isfinite(x) and x > 0 for x in (rrf_molar, rrf_weight)):
@@ -5025,12 +5052,18 @@ def calibrate_rrf_from_standard_mzml(
         return {"error": "No requested analytes had an unambiguous positive-area peak in the standard.", "skipped": skipped}
 
     _write_species_rrfs(updates, table_meta)
+    for item in calibrated:
+        smi = item["smiles"]
+        _STANDARD_RRF_PROVENANCE[smi] = {
+            "molar": item["rrf_molar"], "weight": item["rrf_weight"], "area_source": area_source,
+            "table_rrf": float(format(updates[smi], ".12g")),
+        }
     apply_is_quantitation_to_detected_df()
     _refresh_detected_table_output()
     _trigger_workbench_refresh()
     result = {"calibrated": calibrated, "skipped": skipped, "rrf_basis": basis, "area_source": area_source}
     if area_source != QUANT_CONFIG["area_source"]:
-        result["warning"] = "The standard and crude assay area sources differ; select the calibrated area source before interpreting yields."
+        result["warning"] = "These RRFs will not contribute to assay yields until you select the calibrated area source."
     return result
 
 
@@ -6388,6 +6421,7 @@ def assign_peaks_and_replot_chromatogram(
                     "adduct": adduct_name, "obs_mz": bh["observed_mz"],
                     "calc_mz": calc_mz, "ppm": bh["ppm_error"], "intensity": bh["intensity"],
                 })
+        has_observed_adduct = bool(observed_adducts)
         if observed_adducts:
             observed_adducts.sort(key=lambda x: x["intensity"], reverse=True)
         else:
@@ -6412,6 +6446,7 @@ def assign_peaks_and_replot_chromatogram(
             "classification": cls_label,
             "full_assignment": f"{name} ({cls_label})",
             "is_isobaric": False,
+            "ms1_evidence_verified": has_observed_adduct,
             "formula": formula,
             "mols": [mol],
             "adducts": observed_adducts,
@@ -6705,7 +6740,7 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
     unassigned_real_pct = 0.0
     max_scale_obs = 0.0
     impure_peaks = []
-    is_peak_ids, is_purity_results = [], []
+    is_purity_results = {}
     suggested_seed_rts = []
     seed_dedup_tol = max(2.5 * dt, 2.0)
     preview = []
@@ -6752,8 +6787,7 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
         if p_id > 0 and (is_standard or (area_val >= 1.0 and "od" in globals() and od is not None)):
             pur = check_peak_purity_and_coelution(p_id)
             if is_standard:
-                is_peak_ids.append(p_id)
-                is_purity_results.append(_purity_verified(pur))
+                is_purity_results[p_id] = _purity_verified(pur)
             if pur.get("coeluting_alerts"):
                 pk_seeds = pur.get("suggested_seed_rts", [])
                 impure_peaks.append({
@@ -6783,6 +6817,11 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
         rel_rmse_pct = round(float(np.sqrt(np.mean(res_vec ** 2)) / max(float(np.max(y_arr)), 1.0) * 100.0), 2)
 
     suggested_seed_rts.sort()
+    quant_enabled = bool(QUANT_CONFIG["enabled"])
+    # The actual QC frame is the live fit. Use the same IS-eligibility checks
+    # as the assay so an unmatched label or unavailable EIC cannot pass QC.
+    assay_is_pid = apply_is_quantitation_to_detected_df().get("is_peak_id") if quant_enabled else None
+    is_peak_id = assay_is_pid if quant_enabled else next(iter(is_purity_results), None)
     return {
         "n_peaks": int(len(df)),
         "residual_rel_rmse_pct": rel_rmse_pct,
@@ -6798,10 +6837,10 @@ def _extract_agnostic_qc_metrics(df: pd.DataFrame) -> dict:
         "unassigned_noise_lcap_pct": round(unassigned_noise_pct, 2),
         "unassigned_real_peaks": unassigned_real_peaks,
         "unassigned_real_lcap_pct": round(unassigned_real_pct, 2),
-        "is_quant_enabled": bool(QUANT_CONFIG["enabled"]),
-        "is_peak_found": bool(is_peak_ids),
-        "is_peak_id": is_peak_ids[0] if is_peak_ids else None,
-        "is_peak_pure": len(is_purity_results) == 1 and is_purity_results[0],
+        "is_quant_enabled": quant_enabled,
+        "is_peak_found": is_peak_id in is_purity_results,
+        "is_peak_id": is_peak_id,
+        "is_peak_pure": len(is_purity_results) == 1 and is_purity_results.get(is_peak_id, False),
         "impure_peaks": impure_peaks,
         "suggested_seed_rts": suggested_seed_rts,
         "active_surgical_seeds": {
